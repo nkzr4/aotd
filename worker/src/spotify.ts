@@ -445,7 +445,7 @@ export async function collectOAuthProfile(
         }>;
       }>('/me/top/tracks', userToken, {
         time_range: range,
-        limit: 25,
+        limit: 50,
       });
       for (const tr of resT.items ?? []) {
         recordAlbum(tr.album);
@@ -559,11 +559,11 @@ export async function collectOAuthProfile(
   const longTermArtists = Array.from(longMap.values()).slice(0, 15);
 
   const familiarArtistIds: string[] = [];
-  for (const a of [...recentArtists.slice(0, 2), ...longTermArtists.slice(0, 4)]) {
+  for (const a of [...recentArtists.slice(0, 3), ...longTermArtists.slice(0, 5)]) {
     if (a.mbid && !familiarArtistIds.includes(a.mbid)) {
       familiarArtistIds.push(a.mbid);
     }
-    if (familiarArtistIds.length >= 4) break;
+    if (familiarArtistIds.length >= 6) break;
   }
 
   const { weights7d, weightsLong, frequentGenrePairs, snapshot } = buildGenreProfile(
@@ -658,12 +658,54 @@ export function scoreContemporaneity(
   return { score: 12, note: `Clássico de catálogo (${year}) mantido competitivo pela rubrica.` };
 }
 
+export const UNIVERSAL_ACCLAIMED_SEEDS: GeminiAlbumProposal[] = [
+  { artist: 'Nala Sinephro', title: 'Endlessness', year: 2024, angle: 'fusao' },
+  { artist: 'Floating Points', title: 'Promises', year: 2021, angle: 'fusao' },
+  { artist: 'Yussef Dayes', title: 'Black Classical Music', year: 2023, angle: 'contemporaneo' },
+  { artist: 'Cindy Lee', title: 'Diamond Jubilee', year: 2024, angle: 'contemporaneo' },
+  { artist: 'Slowdive', title: 'Souvlaki', year: 1993, angle: 'classico' },
+  { artist: 'Massive Attack', title: 'Mezzanine', year: 1998, angle: 'classico' },
+  { artist: 'Khruangbin', title: 'Con Todo El Mundo', year: 2018, angle: 'fusao' },
+  { artist: 'Milton Nascimento', title: 'Clube da Esquina', year: 1972, angle: 'classico' },
+  { artist: 'Arthur Verocai', title: 'Arthur Verocai', year: 1972, angle: 'classico' },
+  { artist: 'Magdalena Bay', title: 'Imaginal Disk', year: 2024, angle: 'contemporaneo' },
+  { artist: 'Little Simz', title: 'Sometimes I Might Be Introvert', year: 2021, angle: 'contemporaneo' },
+  { artist: 'Arooj Aftab', title: 'Vulture Prince', year: 2021, angle: 'fusao' },
+  { artist: 'BadBadNotGood', title: 'Talk Memory', year: 2021, angle: 'fusao' },
+  { artist: 'Portishead', title: 'Dummy', year: 1994, angle: 'classico' },
+];
+
+export async function checkSavedAlbumIds(
+  albumIds: string[],
+  token: string
+): Promise<Set<string>> {
+  const unique = Array.from(new Set(albumIds.filter(Boolean)));
+  const saved = new Set<string>();
+  for (let i = 0; i < unique.length; i += 20) {
+    const chunk = unique.slice(i, i + 20);
+    try {
+      const flags = await spotifyGet<boolean[]>('/me/albums/contains', token, {
+        ids: chunk.join(','),
+      });
+      if (Array.isArray(flags)) {
+        chunk.forEach((id, idx) => {
+          if (flags[idx]) saved.add(id);
+        });
+      }
+    } catch {
+      // ignore if user-library-read is temporarily unavailable
+    }
+  }
+  return saved;
+}
+
 function buildFinalist(
   alb: RawSpotifyAlbum,
   artistMap: Map<string, RawSpotifyArtist>,
   knownArtistsNorm: Set<string>,
   profile: OAuthProfileData,
-  currentYear: number
+  currentYear: number,
+  isUnheard = true
 ): SpotifyFinalist {
   const artistsObj = alb.artists ?? [];
   const artistNames = artistsObj.map((a) => a.name ?? '').filter(Boolean);
@@ -691,10 +733,12 @@ function buildFinalist(
     profile.frequentGenrePairs
   );
   const contempEval = scoreContemporaneity(releaseYear, currentYear);
-  const noveltyScore = isNewArtist ? 15 : 8;
-  const noveltyNote = isNewArtist
-    ? 'Artista inédito no seu perfil — descoberta genuína.'
-    : 'Artista conhecido do perfil com álbum de estúdio ainda não ouvido.';
+  const noveltyScore = !isUnheard ? 4 : isNewArtist ? 15 : 8;
+  const noveltyNote = !isUnheard
+    ? 'Álbum aclamado alinhado ao seu perfil (sugestão alternativa).'
+    : isNewArtist
+      ? 'Artista inédito no seu perfil — descoberta genuína.'
+      : 'Artista conhecido do perfil com álbum de estúdio ainda não ouvido.';
 
   return {
     albumId: alb.id,
@@ -710,6 +754,7 @@ function buildFinalist(
     spotifyUrl: alb.external_urls?.spotify ?? `https://open.spotify.com/album/${alb.id}`,
     popularity: Number(alb.popularity ?? artistPop),
     isNewArtist,
+    isUnheard,
     prelimScores: {
       genreFusionAffinity: genreEval.score,
       genreFusionNote: genreEval.note,
@@ -731,7 +776,7 @@ export async function fetchFamiliarUnheardAlbums(
   const candidates: RawSpotifyAlbum[] = [];
   const seenKeys = new Set<string>();
 
-  for (const aid of profile.familiarArtistIds.slice(0, 4)) {
+  for (const aid of profile.familiarArtistIds.slice(0, 6)) {
     try {
       const res = await spotifyGet<{ items?: RawSpotifyAlbum[] }>(`/artists/${aid}/albums`, token, {
         include_groups: 'album',
@@ -751,10 +796,17 @@ export async function fetchFamiliarUnheardAlbums(
     }
   }
 
-  const artistIds = candidates.flatMap((a) => (a.artists ?? []).map((x) => x.id ?? '')).filter(Boolean);
+  const savedIds = await checkSavedAlbumIds(
+    candidates.map((c) => c.id),
+    token
+  );
+  const verifiedUnheard = candidates.filter((c) => !savedIds.has(c.id));
+  const artistIds = verifiedUnheard
+    .flatMap((a) => (a.artists ?? []).map((x) => x.id ?? ''))
+    .filter(Boolean);
   const artistMap = await getArtistsBatch(artistIds, token);
-  return candidates.map((alb) =>
-    buildFinalist(alb, artistMap, knownArtistsNorm, profile, currentYear)
+  return verifiedUnheard.map((alb) =>
+    buildFinalist(alb, artistMap, knownArtistsNorm, profile, currentYear, true)
   );
 }
 
@@ -762,10 +814,10 @@ export async function lookupProposedAlbumsOnSpotify(
   proposals: GeminiAlbumProposal[],
   profile: OAuthProfileData,
   token: string
-): Promise<SpotifyFinalist[]> {
+): Promise<{ unheard: SpotifyFinalist[]; heardBackups: SpotifyFinalist[] }> {
   const currentYear = new Date().getUTCFullYear();
   const knownArtistsNorm = new Set(profile.knownArtistNames.map((n) => normalizeText(n)));
-  const verified: RawSpotifyAlbum[] = [];
+  const candidates: RawSpotifyAlbum[] = [];
   const seenIds = new Set<string>();
   const seenKeys = new Set<string>();
   const seenArtists = new Set<string>();
@@ -806,26 +858,58 @@ export async function lookupProposedAlbumsOnSpotify(
     );
 
     for (const alb of results) {
-      if (!alb) continue;
-      if (profile.excludedAlbumIds.has(alb.id) || seenIds.has(alb.id)) continue;
+      if (!alb || seenIds.has(alb.id)) continue;
       const primary = alb.artists?.[0]?.name ?? '';
       const key = normalizeKey(primary, alb.name);
       const artNorm = normalizeText(primary);
-      if (profile.excludedAlbumKeys.has(key) || seenKeys.has(key) || seenArtists.has(artNorm)) {
+      if (seenKeys.has(key) || seenArtists.has(artNorm)) {
         continue;
       }
       seenIds.add(alb.id);
       seenKeys.add(key);
       seenArtists.add(artNorm);
-      verified.push(alb);
+      candidates.push(alb);
     }
   }
 
-  const artistIds = verified.flatMap((a) => (a.artists ?? []).map((x) => x.id ?? '')).filter(Boolean);
-  const artistMap = await getArtistsBatch(artistIds, token);
-  return verified.map((alb) =>
-    buildFinalist(alb, artistMap, knownArtistsNorm, profile, currentYear)
-  );
+  const [savedIds, artistMap] = await Promise.all([
+    checkSavedAlbumIds(
+      candidates.map((a) => a.id),
+      token
+    ),
+    getArtistsBatch(
+      candidates.flatMap((a) => (a.artists ?? []).map((x) => x.id ?? '')).filter(Boolean),
+      token
+    ),
+  ]);
+
+  const unheard: SpotifyFinalist[] = [];
+  const heardBackups: SpotifyFinalist[] = [];
+
+  for (const alb of candidates) {
+    const primary = alb.artists?.[0]?.name ?? '';
+    const key = normalizeKey(primary, alb.name);
+    const isAlreadyKnown =
+      profile.excludedAlbumIds.has(alb.id) ||
+      profile.excludedAlbumKeys.has(key) ||
+      savedIds.has(alb.id);
+
+    const finalist = buildFinalist(
+      alb,
+      artistMap,
+      knownArtistsNorm,
+      profile,
+      currentYear,
+      !isAlreadyKnown
+    );
+    if (isAlreadyKnown) {
+      heardBackups.push(finalist);
+    } else {
+      unheard.push(finalist);
+    }
+  }
+
+  return { unheard, heardBackups };
 }
 
 export async function fetchOtherAlbumsByArtist(

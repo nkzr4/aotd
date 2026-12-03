@@ -30,24 +30,31 @@ export function buildFallbackRecommendation(
     return scoreB - scoreA;
   });
 
-  const main = ranked[0];
+  const unheardRanked = ranked.filter((f) => f.isUnheard);
+  const main = unheardRanked[0] ?? ranked[0];
   const usedArtists = new Set([main.artists[0]?.toLowerCase() ?? '']);
   const remaining = ranked.filter((f) => !usedArtists.has(f.artists[0]?.toLowerCase() ?? ''));
+  const remainingUnheard = remaining.filter((f) => f.isUnheard);
+  const remainingHeard = remaining.filter((f) => !f.isUnheard);
 
   const mainIsRecent = (main.releaseYear ?? currentYear) >= currentYear - 10;
-  const firstAlt =
+  const pickAlt = (pool: SpotifyFinalist[]) =>
     (mainIsRecent
-      ? remaining.find((f) => f.releaseYear !== null && f.releaseYear < currentYear - 12)
+      ? pool.find((f) => f.releaseYear !== null && f.releaseYear < currentYear - 12)
       : undefined) ??
-    remaining.find((f) => f.isFusion) ??
-    remaining[0];
+    pool.find((f) => f.isFusion) ??
+    pool[0];
+
+  const firstAlt = pickAlt(remainingUnheard) ?? pickAlt(remainingHeard);
 
   const alternatives: SpotifyFinalist[] = [];
   if (firstAlt) {
     alternatives.push(firstAlt);
     usedArtists.add(firstAlt.artists[0]?.toLowerCase() ?? '');
   }
-  const secondAlt = ranked.find((f) => !usedArtists.has(f.artists[0]?.toLowerCase() ?? ''));
+  const secondAlt =
+    remainingUnheard.find((f) => !usedArtists.has(f.artists[0]?.toLowerCase() ?? '')) ??
+    remainingHeard.find((f) => !usedArtists.has(f.artists[0]?.toLowerCase() ?? ''));
   if (secondAlt) alternatives.push(secondAlt);
 
   const mainCrit = estimateFallbackCritical(main);

@@ -226,19 +226,26 @@ async function callGeminiJson<T>(
 
 export async function proposeAcclaimedAlbumsWithGemini(
   env: Env,
-  profile: OAuthProfileData
+  profile: OAuthProfileData,
+  options: { deepCutMode?: boolean; extraExcludedTitles?: string[] } = {}
 ): Promise<{
   proposals: GeminiAlbumProposal[];
   inferred7dGenres: string[];
   inferredLongGenres: string[];
 }> {
+  const excludedSample = Array.from(
+    new Set([...profile.excludedSampleTitles, ...(options.extraExcludedTitles ?? [])])
+  ).slice(0, 60);
+
   const prompt = [
     'Você é um curador musical especialista seguindo rigorosamente o método da skill Album of the Day (/aotd).',
-    'Analise o perfil real do Spotify abaixo e sugira 14 ÁLBUNS DE ESTÚDIO REAIS, COMPLETOS E ACLAMADOS pela crítica/comunidade (Rate Your Music, Album of the Year, Metacritic, Pitchfork, AllMusic) que o usuário AINDA NÃO OUVIU.',
+    options.deepCutMode
+      ? 'O usuário já ouviu os álbuns mais óbvios do estilo. Agora sugira 14 ÁLBUNS DE ESTÚDIO REAIS, MENOS ÓBVIOS (deep cuts, descobertas internacionais, cenas independentes, álbuns cult e lançamentos recentes fora do mainstream imediato) igualmente ACLAMADOS pela crítica/comunidade (Rate Your Music, Album of the Year, Metacritic, Pitchfork, AllMusic) que o usuário NUNCA OUVIU.'
+      : 'Analise o perfil real do Spotify abaixo e sugira 14 ÁLBUNS DE ESTÚDIO REAIS, COMPLETOS E ACLAMADOS pela crítica/comunidade (Rate Your Music, Album of the Year, Metacritic, Pitchfork, AllMusic) que o usuário AINDA NÃO OUVIU.',
     '',
     'REGRAS OBRIGATÓRIAS:',
     '1. Nunca sugira coletâneas (Greatest Hits, Best Of, Anthology), EPs, singles, discos ao vivo (Live at...), trilhas sonoras genéricas, tributos, karaokê ou álbuns genéricos de streaming ("Electronic Jazz Rock", "Lo-fi Study Beats", etc.).',
-    '2. Nunca sugira nenhum álbum listado em excluded_albums nem discos óbvios de artistas já muito saturados no perfil — priorize descobertas genuínas de artistas novos (10 a 11 sugestões) e no máximo 2 a 3 álbuns menos óbvios de artistas queridos.',
+    '2. Nunca sugira nenhum álbum listado em excluded_albums_sample nem discos óbvios de artistas já muito saturados no perfil — priorize descobertas genuínas de artistas novos (10 a 12 sugestões inéditas) e artistas nunca antes escutados pelo usuário.',
     '3. Equilibre as 14 sugestões assim:',
     '   - ~7 lançamentos contemporâneos aclamados (últimos 5–10 anos)',
     '   - ~4 fusões estilísticas que conectam os gêneros recentes (7 dias, peso 60%) com o histórico de longo prazo (peso 40%)',
@@ -269,11 +276,15 @@ export async function proposeAcclaimedAlbumsWithGemini(
       top_7d_genres_spotify: profile.profileSnapshot.top7dGenres,
       top_long_term_genres_spotify: profile.profileSnapshot.topLongTermGenres,
       frequent_genre_pairs: profile.profileSnapshot.frequentGenrePairs,
-      excluded_albums_sample: profile.excludedSampleTitles,
+      excluded_albums_sample: excludedSample,
     }),
   ].join('\n');
 
-  const raw = await callGeminiJson<GeminiProposalsJson>(env, prompt, 0.75);
+  const raw = await callGeminiJson<GeminiProposalsJson>(
+    env,
+    prompt,
+    options.deepCutMode ? 0.9 : 0.75
+  );
   return {
     proposals: Array.isArray(raw?.proposals)
       ? raw.proposals.filter((p) => p && p.artist && p.title).slice(0, 16)
@@ -308,8 +319,9 @@ export function validateAndAssembleGeminiResult(
   const data = raw as Partial<GeminiCurationJson>;
   const byId = new Map(finalists.map((f) => [f.albumId, f]));
 
+  const hasUnheardFinalist = finalists.some((f) => f.isUnheard);
   const mainFinalist = data.main_album_id ? byId.get(data.main_album_id) : undefined;
-  if (!mainFinalist) return null;
+  if (!mainFinalist || (hasUnheardFinalist && !mainFinalist.isUnheard)) return null;
 
   if (!Array.isArray(data.alternatives) || data.alternatives.length !== 2) return null;
   const altEntries: Array<{
@@ -461,8 +473,8 @@ export async function curateWithGemini(
     '',
     'MISSÃO:',
     'Avalie os álbuns verificados no Spotify abaixo aplicando a rubrica 0–100 de /aotd e escolha:',
-    '- main_album_id (#1 Álbum do Dia): maior pontuação total combinando afinidade 7d/histórico + aclamação crítica + contemporaneidade + novidade.',
-    '- alternatives: exatamente 2 sugestões alternativas de ARTISTAS DISTINTOS do #1 e entre si, priorizando variedade útil (ex.: se o #1 for contemporâneo de artista novo, traga um clássico aclamado pré-2000 ou um álbum inédito de artista familiar ou uma fusão marcante).',
+    '- main_album_id (#1 Álbum do Dia): OBRIGATORIAMENTE um álbum com is_unheard: true (estritamente inédito para o usuário), com a maior pontuação combinando afinidade 7d/histórico + aclamação crítica + contemporaneidade + novidade.',
+    '- alternatives: exatamente 2 sugestões alternativas de ARTISTAS DISTINTOS do #1 e entre si. Priorize álbuns com is_unheard: true; só use is_unheard: false como último recurso caso não haja finalistas inéditos suficientes de artistas distintos.',
     '',
     'RUBRICA (0–100 pts):',
     '- genre_fusion_affinity (0–35): 60% últimos 7 dias (21 pts) + 40% histórico antigo (14 pts). Dê 31–35 para fusões diretas ou forte conexão entre momento atual e histórico.',
@@ -536,6 +548,7 @@ export async function curateWithGemini(
         total_tracks: f.totalTracks,
         spotify_popularity: f.popularity,
         is_new_artist: f.isNewArtist,
+        is_unheard: f.isUnheard,
         prelim_scores: f.prelimScores,
       })),
     }),

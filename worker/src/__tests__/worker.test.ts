@@ -20,7 +20,8 @@ function makeFinalist(
   artist: string,
   title: string,
   releaseYear: number,
-  prelimTotal: number
+  prelimTotal: number,
+  isUnheard = true
 ): SpotifyFinalist {
   return {
     albumId,
@@ -36,6 +37,7 @@ function makeFinalist(
     spotifyUrl: `https://open.spotify.com/album/${albumId}`,
     popularity: 68,
     isNewArtist: true,
+    isUnheard,
     prelimScores: {
       genreFusionAffinity: 31,
       genreFusionNote: 'Fusão alinhada ao perfil.',
@@ -450,5 +452,70 @@ describe('worker eligibility, matching, Gemini validator, fallback, and router',
     const cachedKv = await kv.get(`daily:cloud-user-1:${todayIso}`, 'json');
     expect((cachedKv as { id?: string } | null)?.id).toBe(rec.id);
     expect(fetchSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('strictly enforces unheard main album while allowing non-unheard fallback alternatives', () => {
+    const unheardMain = makeFinalist('alb-unheard', 'Artist New', 'Unheard Gem', 2024, 58, true);
+    const unheardAlt = makeFinalist('alb-alt-new', 'Artist Two', 'Other New', 2023, 56, true);
+    const heardHigherScore = makeFinalist(
+      'alb-heard',
+      'Artist Heard',
+      'Already Heard',
+      2025,
+      80,
+      false
+    );
+
+    // Fallback MUST still choose unheardMain even though heardHigherScore has higher prelimTotal
+    const fallbackRec = buildFallbackRecommendation([heardHigherScore, unheardAlt, unheardMain], {
+      profileSnapshot: { top7dGenres: ['electronic'], topLongTermGenres: ['jazz'], frequentGenrePairs: [] },
+      profileSource: 'spotify_oauth',
+      profileLabel: 'Spotify',
+      otherAlbums: [],
+    });
+    expect(fallbackRec.mainAlbum.albumId).toBe('alb-unheard');
+    expect(fallbackRec.alternatives.map((a) => a.albumId)).toContain('alb-alt-new');
+    expect(fallbackRec.alternatives.map((a) => a.albumId)).toContain('alb-heard');
+
+    // Gemini validator rejects picking a non-unheard album as #1 when an unheard finalist exists
+    const rejectedMain = validateAndAssembleGeminiResult(
+      {
+        main_album_id: 'alb-heard',
+        critical_acclaim: 28,
+        alternatives: [
+          { album_id: 'alb-unheard', critical_acclaim: 26, rationale: 'a', mini_briefing: 'b', critical_sources: 'c' },
+          { album_id: 'alb-alt-new', critical_acclaim: 25, rationale: 'a', mini_briefing: 'b', critical_sources: 'c' },
+        ],
+      },
+      [heardHigherScore, unheardAlt, unheardMain],
+      {
+        profileSnapshot: { top7dGenres: ['electronic'], topLongTermGenres: ['jazz'], frequentGenrePairs: [] },
+        profileSource: 'spotify_oauth',
+        profileLabel: 'Spotify',
+        otherAlbums: [],
+      }
+    );
+    expect(rejectedMain).toBeNull();
+
+    // Gemini validator accepts unheard #1 paired with a heard fallback alternative
+    const accepted = validateAndAssembleGeminiResult(
+      {
+        main_album_id: 'alb-unheard',
+        critical_acclaim: 28,
+        alternatives: [
+          { album_id: 'alb-alt-new', critical_acclaim: 26, rationale: 'a', mini_briefing: 'b', critical_sources: 'c' },
+          { album_id: 'alb-heard', critical_acclaim: 25, rationale: 'a', mini_briefing: 'b', critical_sources: 'c' },
+        ],
+      },
+      [heardHigherScore, unheardAlt, unheardMain],
+      {
+        profileSnapshot: { top7dGenres: ['electronic'], topLongTermGenres: ['jazz'], frequentGenrePairs: [] },
+        profileSource: 'spotify_oauth',
+        profileLabel: 'Spotify',
+        otherAlbums: [],
+      }
+    );
+    expect(accepted?.mainAlbum.albumId).toBe('alb-unheard');
+    expect(accepted?.alternatives).toHaveLength(2);
   });
 });

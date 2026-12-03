@@ -15,6 +15,7 @@ import {
   normalizeKey,
   normalizeText,
   SpotifyAuthHttpError,
+  UNIVERSAL_ACCLAIMED_SEEDS,
 } from './spotify';
 import { DailyRecommendation, Env, RecommendRequest, SpotifyFinalist } from './types';
 
@@ -429,31 +430,88 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
         oauthProfile.profileSnapshot.topLongTermGenres = geminiStageA.inferredLongGenres.slice(0, 6);
       }
 
-      const proposedVerified = await lookupProposedAlbumsOnSpotify(
+      const tier1Lookup = await lookupProposedAlbumsOnSpotify(
         geminiStageA.proposals,
         oauthProfile,
         payload.spotifyAccessToken
       );
 
-      // Merge proposed verified discoveries + familiar unheard albums, deduplicated by albumId & primary artist
-      const finalists: SpotifyFinalist[] = [];
+      const unheardPool: SpotifyFinalist[] = [];
+      const heardBackupPool: SpotifyFinalist[] = [];
       const seenIds = new Set<string>();
-      const seenArtists = new Set<string>();
+      const seenUnheardArtists = new Set<string>();
+      const seenAnyArtists = new Set<string>();
 
-      for (const item of [...proposedVerified, ...familiarAlbums]) {
-        const artKey = normalizeText(item.artists[0] ?? item.title);
-        if (seenIds.has(item.albumId) || seenArtists.has(artKey)) continue;
-        seenIds.add(item.albumId);
-        seenArtists.add(artKey);
-        finalists.push(item);
-        if (finalists.length >= 14) break;
+      const pushCandidates = (
+        unheardList: SpotifyFinalist[],
+        heardList: SpotifyFinalist[]
+      ) => {
+        for (const item of unheardList) {
+          const artKey = normalizeText(item.artists[0] ?? item.title);
+          if (seenIds.has(item.albumId) || seenUnheardArtists.has(artKey)) continue;
+          seenIds.add(item.albumId);
+          seenUnheardArtists.add(artKey);
+          seenAnyArtists.add(artKey);
+          unheardPool.push(item);
+        }
+        for (const item of heardList) {
+          const artKey = normalizeText(item.artists[0] ?? item.title);
+          if (seenIds.has(item.albumId) || seenAnyArtists.has(artKey)) continue;
+          seenIds.add(item.albumId);
+          seenAnyArtists.add(artKey);
+          heardBackupPool.push(item);
+        }
+      };
+
+      pushCandidates([...tier1Lookup.unheard, ...familiarAlbums], tier1Lookup.heardBackups);
+
+      // Tier 2: Deep-cut Gemini rescue if fewer than 3 distinct unheard finalists were found
+      if (unheardPool.length < 3) {
+        const extraExcludedTitles = geminiStageA.proposals.map(
+          (p) => `${p.artist} - ${p.title}`
+        );
+        const tier2StageA = await proposeAcclaimedAlbumsWithGemini(env, oauthProfile, {
+          deepCutMode: true,
+          extraExcludedTitles,
+        });
+        const tier2Lookup = await lookupProposedAlbumsOnSpotify(
+          tier2StageA.proposals,
+          oauthProfile,
+          payload.spotifyAccessToken
+        );
+        pushCandidates(tier2Lookup.unheard, tier2Lookup.heardBackups);
       }
 
+      // Tier 3: Universal acclaimed studio seeds rescue so #1 unheard + 2 alternatives are guaranteed
+      if (unheardPool.length < 1 || unheardPool.length + heardBackupPool.length < 3) {
+        const tier3Lookup = await lookupProposedAlbumsOnSpotify(
+          UNIVERSAL_ACCLAIMED_SEEDS,
+          oauthProfile,
+          payload.spotifyAccessToken
+        );
+        pushCandidates(tier3Lookup.unheard, tier3Lookup.heardBackups);
+      }
+
+      // Build final finalists: prioritize unheardPool strictly, append heardBackupPool only when < 3 unheard
+      const finalists: SpotifyFinalist[] = unheardPool.slice(0, 14);
       if (finalists.length < 3) {
+        const finalistArtists = new Set(
+          finalists.map((f) => normalizeText(f.artists[0] ?? f.title))
+        );
+        for (const backup of heardBackupPool) {
+          const artKey = normalizeText(backup.artists[0] ?? backup.title);
+          if (finalistArtists.has(artKey)) continue;
+          finalistArtists.add(artKey);
+          finalists.push(backup);
+          if (finalists.length >= 6) break;
+        }
+      }
+
+      if (finalists.length === 0) {
         return jsonResponse(
           {
             error:
-              'Não encontramos candidatos inéditos suficientes no Spotify para o seu perfil agora. Tente novamente em instantes.',
+              'Não encontramos candidatos suficientes no Spotify para o seu perfil agora. Tente novamente em instantes.',
           },
           422,
           cors
@@ -461,11 +519,14 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
       }
 
       const geminiStageB = await curateWithGemini(env, oauthProfile, finalists);
-      const chosenMainId =
-        geminiStageB && finalists.some((f) => f.albumId === geminiStageB.main_album_id)
-          ? geminiStageB.main_album_id
-          : finalists[0].albumId;
-      const chosenMain = finalists.find((f) => f.albumId === chosenMainId) ?? finalists[0];
+      const hasUnheard = finalists.some((f) => f.isUnheard);
+      const preferredDefaultMain = finalists.find((f) => f.isUnheard) ?? finalists[0];
+      const geminiMain =
+        geminiStageB &&
+        finalists.find(
+          (f) => f.albumId === geminiStageB.main_album_id && (!hasUnheard || f.isUnheard)
+        );
+      const chosenMain = geminiMain ?? preferredDefaultMain;
 
       const otherAlbums = await fetchOtherAlbumsByArtist(
         chosenMain.primaryArtistId,

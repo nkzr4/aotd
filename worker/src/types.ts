@@ -137,6 +137,7 @@ export interface SpotifyFinalist {
   spotifyUrl: string;
   popularity: number;
   isNewArtist: boolean;
+  isUnheard: boolean;
   prelimScores: {
     genreFusionAffinity: number;
     genreFusionNote: string;
