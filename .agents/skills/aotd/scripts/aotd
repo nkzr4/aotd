@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+"""Unified CLI entrypoint for the `aotd` skill scripts."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+from typing import Callable
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import auth
+import fetch_profile
+import lookup_album
+import save_recommendation
+
+COMMANDS: dict[str, tuple[Callable[[], int], str]] = {
+    "auth": (auth.main, "Autentica sua conta do Spotify via OAuth 2.0 PKCE"),
+    "fetch": (fetch_profile.main, "Coleta perfil (7 dias + longo prazo) e gera candidatos"),
+    "lookup": (lookup_album.main, "Busca um ou mais álbuns no Spotify e valida elegibilidade"),
+    "save": (save_recommendation.main, "Salva recomendação em data/history.json e recommendations/YYYY-MM-DD.html"),
+}
+
+
+def _print_help() -> None:
+    print("Uso: aotd <comando> [opções]\n")
+    print("Comandos disponíveis:")
+    for name, (_, desc) in COMMANDS.items():
+        print(f"  {name:<8} {desc}")
+    print("\nUse `aotd <comando> --help` para ver as opções de um comando específico.")
+
+
+def main() -> int:
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+        _print_help()
+        return 0
+
+    subcommand = sys.argv[1]
+    entry = COMMANDS.get(subcommand)
+    if entry is None:
+        print(f"Erro: comando desconhecido '{subcommand}'.\n", file=sys.stderr)
+        _print_help()
+        return 2
+
+    handler, _ = entry
+    sys.argv = [f"aotd {subcommand}", *sys.argv[2:]]
+    return handler()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

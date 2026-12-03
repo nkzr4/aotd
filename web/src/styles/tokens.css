@@ -1,0 +1,37 @@
+:root {
+  --bg: #120916;
+  --surface: rgba(18, 9, 24, 0.38);
+  --surface-alt: rgba(30, 14, 40, 0.44);
+  --text: #faf6fc;
+  --muted: #d7c7de;
+  --divider: rgba(56, 188, 189, 0.22);
+  --accent: #38bcbd;
+  --accent-2: #FFFA72;
+  --accent-3: #691057;
+  --accent-grad: linear-gradient(135deg, #38bcbd 0%, #FFFA72 100%);
+  --accent-ink: #140819;
+  --btn-rest-bg: #38bcbd;
+  --btn-rest-ink: #0f2024;
+  --btn-hover-bg: #FFFA72;
+  --btn-hover-ink: #1b0e1e;
+  --gate-white: #FFFA72;
+  --gate-100: #9be8e8;
+  --gate-200: #38bcbd;
+  --gate-300: #7f296f;
+  --gate-400: #691057;
+  --gate-500: #38072f;
+  --loader-text: #FFFA72;
+  --loader-bar: #38bcbd;
+  --loader-inner: #FFFA72;
+  --chip-bg: rgba(56, 188, 189, 0.16);
+  --chip-ink: #d7f8f8;
+  --shared-bg: rgba(255, 250, 114, 0.18);
+  --shared-ink: #fffb9c;
+  --tier-high-bg: rgba(56, 188, 189, 0.22);
+  --tier-high-ink: #9ff3f3;
+  --tier-mid-bg: rgba(255, 250, 114, 0.18);
+  --tier-mid-ink: #fffb9c;
+  --shadow: 0 22px 54px rgba(0, 0, 0, 0.56);
+  --font-display: 'Outfit', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-sans: 'Outfit', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+}

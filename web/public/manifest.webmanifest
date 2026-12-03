@@ -1,0 +1,19 @@
+{
+  "name": "Álbum do Dia — AOTD",
+  "short_name": "Álbum do Dia",
+  "description": "Curadoria musical diária personalizada via Spotify com histórico navegável.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#120916",
+  "theme_color": "#120916",
+  "lang": "pt-BR",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="12" y1="8" x2="116" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#691057" />
+      <stop offset="60%" stop-color="#38bcbd" />
+      <stop offset="100%" stop-color="#FFFA72" />
+    </linearGradient>
+    <linearGradient id="vinyl" x1="28" y1="28" x2="100" y2="100" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1e0e28" />
+      <stop offset="100%" stop-color="#120916" />
+    </linearGradient>
+  </defs>
+  <rect width="128" height="128" rx="28" fill="#120916" />
+  <rect x="6" y="6" width="116" height="116" rx="24" fill="url(#bg)" fill-opacity="0.22" stroke="#38bcbd" stroke-opacity="0.45" stroke-width="2" />
+  <circle cx="64" cy="64" r="42" fill="url(#vinyl)" />
+  <circle cx="64" cy="64" r="34" stroke="#38bcbd" stroke-opacity="0.28" stroke-width="1.5" />
+  <circle cx="64" cy="64" r="25" stroke="#FFFA72" stroke-opacity="0.22" stroke-width="1.5" />
+  <circle cx="64" cy="64" r="15" fill="url(#bg)" />
+  <circle cx="64" cy="64" r="4.5" fill="#120916" />
+  <path
+    d="M99 21L101.6 27.4L108 30L101.6 32.6L99 39L96.4 32.6L90 30L96.4 27.4L99 21Z"
+    fill="#FFFA72"
+  />
+</svg>

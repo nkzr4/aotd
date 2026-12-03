@@ -1,0 +1,333 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { buildFallbackRecommendation } from '../fallback';
+import {
+  recordGeminiOutage,
+  resetGeminiStatusForTests,
+  validateAndAssembleGeminiResult,
+} from '../gemini';
+import {
+  getCachedDailyRecommendation,
+  handleRequest,
+  isDailyQuotaUsed,
+  resetDailyQuotaForTests,
+  setCachedDailyRecommendation,
+} from '../index';
+import { isEligibleSpotifyAlbum, isStrongAlbumMatch } from '../spotify';
+import { SpotifyFinalist } from '../types';
+
+function makeFinalist(
+  albumId: string,
+  artist: string,
+  title: string,
+  releaseYear: number,
+  prelimTotal: number
+): SpotifyFinalist {
+  return {
+    albumId,
+    title,
+    artists: [artist],
+    primaryArtistId: `art-${artist}`,
+    genres: ['electronic', 'nu-jazz'],
+    matchedGenres: ['electronic'],
+    isFusion: true,
+    releaseYear,
+    totalTracks: 10,
+    coverUrl: `https://i.scdn.co/image/${albumId}`,
+    spotifyUrl: `https://open.spotify.com/album/${albumId}`,
+    popularity: 68,
+    isNewArtist: true,
+    prelimScores: {
+      genreFusionAffinity: 31,
+      genreFusionNote: 'Fusão alinhada ao perfil.',
+      contemporaneity: releaseYear >= 2020 ? 20 : 12,
+      contemporaneityNote: `Lançado em ${releaseYear}.`,
+      novelty: 15,
+      noveltyNote: 'Artista inédito.',
+      prelimTotal,
+    },
+  };
+}
+
+describe('worker eligibility, matching, Gemini validator, fallback, and router', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+  it('filters out singles, short EPs, live recordings, and greatest hits', () => {
+    expect(
+      isEligibleSpotifyAlbum({
+        album_type: 'album',
+        name: 'Endlessness',
+        total_tracks: 10,
+        artists: [{ id: '1', name: 'Nala Sinephro' }],
+      })
+    ).toBe(true);
+
+    expect(
+      isEligibleSpotifyAlbum({
+        album_type: 'single',
+        name: 'Single Track',
+        total_tracks: 6,
+        artists: [{ id: '1', name: 'Artist' }],
+      })
+    ).toBe(false);
+
+    expect(
+      isEligibleSpotifyAlbum({
+        album_type: 'album',
+        name: 'Mini EP',
+        total_tracks: 5,
+        artists: [{ id: '1', name: 'Artist' }],
+      })
+    ).toBe(false);
+
+    expect(
+      isEligibleSpotifyAlbum({
+        album_type: 'album',
+        name: 'Live at Wembley',
+        total_tracks: 14,
+        artists: [{ id: '1', name: 'Artist' }],
+      })
+    ).toBe(false);
+
+    expect(
+      isEligibleSpotifyAlbum({
+        album_type: 'album',
+        name: 'Greatest Hits',
+        total_tracks: 18,
+        artists: [{ id: '1', name: 'Artist' }],
+      })
+    ).toBe(false);
+  });
+
+  it('rejects generic stock albums and matches authentic artist+title pairs', () => {
+    expect(
+      isStrongAlbumMatch('Nala Sinephro', 'Endlessness', ['Nala Sinephro'], 'Endlessness')
+    ).toBe(true);
+
+    expect(
+      isStrongAlbumMatch('Slowdive', 'Souvlaki', ['Slowdive'], 'Souvlaki (Remastered)')
+    ).toBe(true);
+
+    // Rejects generic stock album with genre-keyword title
+    expect(
+      isStrongAlbumMatch(
+        'Nala Sinephro',
+        'Endlessness',
+        ['Jazz Study Orchestra'],
+        'Electronic Jazz Rock'
+      )
+    ).toBe(false);
+  });
+
+  it('validates Gemini JSON against finalist IDs and rejects hallucinated IDs', () => {
+    const finalists = [
+      makeFinalist('alb1', 'Nala Sinephro', 'Endlessness', 2024, 66),
+      makeFinalist('alb2', 'Deftones', 'private music', 2025, 64),
+      makeFinalist('alb3', 'Slowdive', 'Souvlaki', 1993, 58),
+    ];
+
+    const invalid = validateAndAssembleGeminiResult(
+      {
+        main_album_id: 'invented-id',
+        critical_acclaim: 28,
+        alternatives: [
+          { album_id: 'alb2', critical_acclaim: 25, rationale: 'a', mini_briefing: 'b', critical_sources: 'c' },
+          { album_id: 'alb3', critical_acclaim: 25, rationale: 'a', mini_briefing: 'b', critical_sources: 'c' },
+        ],
+      },
+      finalists,
+      {
+        profileSnapshot: { top7dGenres: ['electronic'], topLongTermGenres: ['nu-jazz'], frequentGenrePairs: [] },
+        profileSource: 'spotify_oauth',
+        profileLabel: 'Spotify',
+        otherAlbums: [],
+      }
+    );
+    expect(invalid).toBeNull();
+
+    const valid = validateAndAssembleGeminiResult(
+      {
+        main_album_id: 'alb1',
+        genre_fusion_affinity: 33,
+        critical_acclaim: 29,
+        contemporaneity: 20,
+        novelty: 15,
+        critical_note: 'Aclamado em 2024.',
+        critical_sources: 'Pitchfork 8.5/10 · Metacritic 83/100',
+        genre_fusion_note: 'Fusão exata.',
+        contemporaneity_note: '2024.',
+        novelty_note: 'Inédita.',
+        album_briefing: 'Briefing rico do álbum.',
+        artist_briefing: 'Briefing do artista.',
+        profile_connection: 'Conexão clara.',
+        alternatives: [
+          {
+            album_id: 'alb2',
+            genre_fusion_affinity: 31,
+            critical_acclaim: 26,
+            contemporaneity: 20,
+            novelty: 15,
+            critical_sources: 'Metacritic 90',
+            rationale: 'Razão 1',
+            mini_briefing: 'Mini 1',
+          },
+          {
+            album_id: 'alb3',
+            genre_fusion_affinity: 29,
+            critical_acclaim: 27,
+            contemporaneity: 12,
+            novelty: 15,
+            critical_sources: 'Pitchfork 9.3',
+            rationale: 'Razão 2',
+            mini_briefing: 'Mini 2',
+          },
+        ],
+      },
+      finalists,
+      {
+        profileSnapshot: { top7dGenres: ['electronic'], topLongTermGenres: ['nu-jazz'], frequentGenrePairs: [] },
+        profileSource: 'spotify_oauth',
+        profileLabel: 'Spotify',
+        otherAlbums: [{ albumId: 'other1', title: 'Space 1.8', releaseYear: 2021, spotifyUrl: 'https://open.spotify.com/album/other1' }],
+      }
+    );
+
+    expect(valid).not.toBeNull();
+    expect(valid?.mainAlbum.spotifyAlbumId).toBe('alb1');
+    expect(valid?.mainAlbum.scores.total).toBe(97);
+    expect(valid?.mainAlbum.otherAlbums).toHaveLength(1);
+    expect(valid?.alternatives[0].spotifyAlbumId).toBe('alb2');
+    expect(valid?.alternatives[1].spotifyAlbumId).toBe('alb3');
+  });
+
+  it('builds deterministic fallback preserving real Spotify album IDs and distinct artists', () => {
+    const finalists = [
+      makeFinalist('alb1', 'Artist A', 'Album 1', 2024, 66),
+      makeFinalist('alb1-dup', 'Artist A', 'Album 1B', 2023, 65),
+      makeFinalist('alb2', 'Artist B', 'Album 2', 2025, 63),
+      makeFinalist('alb3', 'Artist C', 'Classic 1995', 1995, 55),
+    ];
+
+    const rec = buildFallbackRecommendation(finalists, {
+      profileSnapshot: { top7dGenres: ['electronic'], topLongTermGenres: ['nu-jazz'], frequentGenrePairs: [] },
+      profileSource: 'spotify_oauth',
+      profileLabel: 'Spotify',
+      otherAlbums: [],
+    });
+
+    expect(rec.mainAlbum.spotifyAlbumId).toBe('alb1');
+    expect(rec.mainAlbum.scores.criticalAcclaim).toBeLessThanOrEqual(15);
+    expect(rec.alternatives).toHaveLength(2);
+    const artists = new Set([rec.mainAlbum.artists[0], ...rec.alternatives.map((a) => a.artists[0])]);
+    expect(artists.size).toBe(3);
+  });
+
+  it('returns 401 on /api/recommend when spotifyAccessToken is missing and enforces ALLOWED_ORIGINS', async () => {
+    const healthRes = await handleRequest(
+      new Request('https://example.com/api/health', {
+        headers: { Origin: 'https://user.github.io' },
+      }),
+      {
+        GEMINI_API_KEY: 'gkey',
+        ALLOWED_ORIGINS: 'https://user.github.io',
+      }
+    );
+    expect(healthRes.status).toBe(200);
+    expect(healthRes.headers.get('Access-Control-Allow-Origin')).toBe('https://user.github.io');
+    const healthJson = (await healthRes.json()) as { ok: boolean; geminiConfigured: boolean };
+    expect(healthJson.ok).toBe(true);
+    expect(healthJson.geminiConfigured).toBe(true);
+
+    const blockedOriginRes = await handleRequest(
+      new Request('https://example.com/api/recommend', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Origin: 'https://evil.example.com',
+        },
+        body: JSON.stringify({ source: 'spotify_oauth', spotifyAccessToken: 'tok' }),
+      }),
+      { ALLOWED_ORIGINS: 'https://user.github.io' }
+    );
+    expect(blockedOriginRes.status).toBe(403);
+
+    const recRes = await handleRequest(
+      new Request('https://example.com/api/recommend', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ source: 'spotify_oauth' }),
+      }),
+      {}
+    );
+    expect(recRes.status).toBe(401);
+  });
+
+  it('caches and reuses the daily recommendation per Spotify user ID and date', () => {
+    resetDailyQuotaForTests();
+    const finalists = [
+      makeFinalist('alb1', 'Artist A', 'Album 1', 2024, 66),
+      makeFinalist('alb2', 'Artist B', 'Album 2', 2025, 63),
+      makeFinalist('alb3', 'Artist C', 'Classic 1995', 1995, 55),
+    ];
+    const rec = buildFallbackRecommendation(finalists, {
+      spotifyUserId: 'user-123',
+      profileSnapshot: { top7dGenres: ['electronic'], topLongTermGenres: ['nu-jazz'], frequentGenrePairs: [] },
+      profileSource: 'spotify_oauth',
+      profileLabel: 'Spotify',
+      otherAlbums: [],
+    });
+
+    expect(isDailyQuotaUsed('user-123', '2026-12-03')).toBe(false);
+    expect(getCachedDailyRecommendation('user-123', '2026-12-03')).toBeNull();
+
+    setCachedDailyRecommendation('user-123', '2026-12-03', rec);
+
+    expect(isDailyQuotaUsed('user-123', '2026-12-03')).toBe(true);
+    expect(getCachedDailyRecommendation('user-123', '2026-12-03')?.id).toBe(rec.id);
+    expect(isDailyQuotaUsed('user-456', '2026-12-03')).toBe(false);
+    expect(isDailyQuotaUsed('user-123', '2026-12-04')).toBe(false);
+  });
+
+  it('reports /api/status unavailable when GEMINI_API_KEY is missing or circuit breaker is tripped', async () => {
+    resetGeminiStatusForTests();
+
+    const noKeyRes = await handleRequest(new Request('https://example.com/api/status'), {});
+    expect(noKeyRes.status).toBe(200);
+    const noKeyJson = (await noKeyRes.json()) as { available: boolean; reason?: string };
+    expect(noKeyJson.available).toBe(false);
+    expect(noKeyJson.reason).toBe('missing_key');
+
+    recordGeminiOutage(429);
+    const breakerRes = await handleRequest(new Request('https://example.com/api/status'), {
+      GEMINI_API_KEY: 'fake-key',
+    });
+    expect(breakerRes.status).toBe(200);
+    const breakerJson = (await breakerRes.json()) as { available: boolean; reason?: string };
+    expect(breakerJson.available).toBe(false);
+    expect(breakerJson.reason).toBe('quota_exceeded');
+    resetGeminiStatusForTests();
+  });
+
+  it('returns 403 with SPOTIFY_NOT_ALLOWLISTED when Spotify /v1/me rejects unlisted account', async () => {
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response('User may not be registered', { status: 403 })
+    );
+
+    const res = await handleRequest(
+      new Request('https://example.com/api/recommend', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          source: 'spotify_oauth',
+          spotifyAccessToken: 'unlisted-token',
+        }),
+      }),
+      { GEMINI_API_KEY: 'gkey' }
+    );
+
+    expect(res.status).toBe(403);
+    const body = (await res.json()) as { code?: string; error?: string };
+    expect(body.code).toBe('SPOTIFY_NOT_ALLOWLISTED');
+    expect(body.error).toContain('allowlist');
+  });
+});

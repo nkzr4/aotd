@@ -1,0 +1,7 @@
+name = "aotd-api"
+main = "src/index.ts"
+compatibility_date = "2026-01-01"
+
+[vars]
+GEMINI_MODEL = "gemini-flash-latest"
+ALLOWED_ORIGINS = "https://nkzr4.github.io"
