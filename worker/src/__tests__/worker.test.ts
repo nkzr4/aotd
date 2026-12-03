@@ -48,6 +48,25 @@ function makeFinalist(
   };
 }
 
+function createMockKv(): KVNamespace {
+  const store = new Map<string, string>();
+  return {
+    get: async (key: string, type?: string) => {
+      const val = store.get(key) ?? null;
+      if (val === null) return null;
+      return type === 'json' ? JSON.parse(val) : val;
+    },
+    put: async (key: string, value: string) => {
+      store.set(key, String(value));
+    },
+    delete: async (key: string) => {
+      store.delete(key);
+    },
+    list: async () => ({ keys: [], list_complete: true, cacheStatus: null }),
+    getWithMetadata: async () => ({ value: null, metadata: null, cacheStatus: null }),
+  } as unknown as KVNamespace;
+}
+
 describe('worker eligibility, matching, Gemini validator, fallback, and router', () => {
   afterEach(() => {
     vi.restoreAllMocks();
@@ -355,5 +374,81 @@ describe('worker eligibility, matching, Gemini validator, fallback, and router',
     );
     expect(valid.status).toBe(200);
     expect(valid.headers.get('Content-Type')).toBe('image/jpeg');
+  });
+
+  it('persists, loads, and deletes per-account cloud history in KV while keeping same-day cache', async () => {
+    resetDailyQuotaForTests();
+    const kv = createMockKv();
+    const todayIso = new Date().toISOString().slice(0, 10);
+    const finalists = [
+      makeFinalist('alb1', 'Artist A', 'Album 1', 2024, 66),
+      makeFinalist('alb2', 'Artist B', 'Album 2', 2025, 63),
+      makeFinalist('alb3', 'Artist C', 'Classic 1995', 1995, 55),
+    ];
+    const rec = buildFallbackRecommendation(finalists, {
+      spotifyUserId: 'cloud-user-1',
+      profileSnapshot: { top7dGenres: ['jazz'], topLongTermGenres: ['electronic'], frequentGenrePairs: [] },
+      profileSource: 'spotify_oauth',
+      profileLabel: 'Spotify (Cloud Tester)',
+      otherAlbums: [],
+    });
+
+    await kv.put(`history:cloud-user-1`, JSON.stringify([rec]));
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const urlStr =
+        typeof input === 'string'
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      if (urlStr.endsWith('/me')) {
+        return new Response(JSON.stringify({ id: 'cloud-user-1', display_name: 'Cloud Tester' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response('unexpected', { status: 500 });
+    });
+
+    const getRes = await handleRequest(
+      new Request('https://example.com/api/history', {
+        method: 'GET',
+        headers: {
+          Authorization: 'Bearer mock-token',
+          Origin: 'https://nkzr4.github.io',
+        },
+      }),
+      { AOTD_STORE: kv, ALLOWED_ORIGINS: 'https://nkzr4.github.io' }
+    );
+    expect(getRes.status).toBe(200);
+    expect(getRes.headers.get('Access-Control-Allow-Methods')).toContain('DELETE');
+    const getBody = (await getRes.json()) as {
+      userId: string;
+      history: Array<{ id: string }>;
+      todayCached: { id: string } | null;
+    };
+    expect(getBody.userId).toBe('cloud-user-1');
+    expect(getBody.history).toHaveLength(1);
+    expect(getBody.todayCached?.id).toBe(rec.id);
+
+    const delRes = await handleRequest(
+      new Request(`https://example.com/api/history/${encodeURIComponent(rec.id)}`, {
+        method: 'DELETE',
+        headers: {
+          Authorization: 'Bearer mock-token',
+          Origin: 'https://nkzr4.github.io',
+        },
+      }),
+      { AOTD_STORE: kv, ALLOWED_ORIGINS: 'https://nkzr4.github.io' }
+    );
+    expect(delRes.status).toBe(200);
+    const delBody = (await delRes.json()) as { history: Array<{ id: string }> };
+    expect(delBody.history).toHaveLength(0);
+
+    // Same-day cache remains in KV so re-requesting today on another device reuses the album
+    const cachedKv = await kv.get(`daily:cloud-user-1:${todayIso}`, 'json');
+    expect((cachedKv as { id?: string } | null)?.id).toBe(rec.id);
+    expect(fetchSpy).toHaveBeenCalledTimes(2);
   });
 });

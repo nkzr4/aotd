@@ -1,4 +1,5 @@
 export interface Env {
+  AOTD_STORE?: KVNamespace;
   GEMINI_API_KEY?: string;
   GEMINI_MODEL?: string;
   ALLOWED_ORIGINS?: string;

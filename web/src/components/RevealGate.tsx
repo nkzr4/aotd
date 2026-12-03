@@ -119,8 +119,63 @@ export const RevealGate: React.FC<RevealGateProps> = ({
     );
   }
 
+  const hasHeaderActions = Boolean(
+    (historyCount > 0 && onOpenHistory) || (!isAuthenticated && hasTodayCached) || isAuthenticated
+  );
+
   return (
     <section id="reveal-gate" className="reveal-gate" aria-label="Revelar Álbum do Dia">
+      <header className="masthead gate-masthead">
+        <div className="masthead-brand">
+          <span className="masthead-kicker">Álbum do Dia</span>
+        </div>
+
+        {hasHeaderActions && (
+          <div className="header-actions">
+            {historyCount > 0 && onOpenHistory && (
+              <button
+                type="button"
+                className="morph-btn"
+                style={{ '--btn-w': '176px' } as React.CSSProperties}
+                data-label={`Ver histórico (${historyCount})`}
+                aria-label={`Ver histórico (${historyCount})`}
+                title={`Ver histórico (${historyCount})`}
+                onClick={onOpenHistory}
+              >
+                {HISTORY_ICON}
+              </button>
+            )}
+            {!isAuthenticated && hasTodayCached && (
+              <button
+                type="button"
+                className="morph-btn"
+                style={{ '--btn-w': '186px' } as React.CSSProperties}
+                data-label="Conectar Spotify"
+                aria-label="Conectar Spotify"
+                title="Conectar Spotify"
+                disabled={!isSpotifyOAuthConfigured()}
+                onClick={() => void handleConnectSpotify()}
+              >
+                {SPOTIFY_ICON}
+              </button>
+            )}
+            {isAuthenticated && (
+              <button
+                type="button"
+                className="morph-btn morph-btn-danger"
+                style={{ '--btn-w': '212px' } as React.CSSProperties}
+                data-label="Desconectar do Spotify"
+                aria-label="Desconectar do Spotify"
+                title="Desconectar do Spotify"
+                onClick={onDisconnect}
+              >
+                {LOGOUT_ICON}
+              </button>
+            )}
+          </div>
+        )}
+      </header>
+
       <div className="gate-main">
         {!canOpenReveal ? (
           <div className="gate-oauth-card">
@@ -268,50 +323,6 @@ export const RevealGate: React.FC<RevealGateProps> = ({
       </div>
 
       <footer className="gate-footer">
-        {((historyCount > 0 && onOpenHistory) || (!isAuthenticated && hasTodayCached) || isAuthenticated) && (
-          <div className="gate-footer-actions">
-            {historyCount > 0 && onOpenHistory && (
-              <button
-                type="button"
-                className="morph-btn"
-                style={{ '--btn-w': '176px' } as React.CSSProperties}
-                data-label={`Ver histórico (${historyCount})`}
-                aria-label={`Ver histórico (${historyCount})`}
-                title={`Ver histórico (${historyCount})`}
-                onClick={onOpenHistory}
-              >
-                {HISTORY_ICON}
-              </button>
-            )}
-            {!isAuthenticated && hasTodayCached && (
-              <button
-                type="button"
-                className="morph-btn"
-                style={{ '--btn-w': '186px' } as React.CSSProperties}
-                data-label="Conectar Spotify"
-                aria-label="Conectar Spotify"
-                title="Conectar Spotify"
-                disabled={!isSpotifyOAuthConfigured()}
-                onClick={() => void handleConnectSpotify()}
-              >
-                {SPOTIFY_ICON}
-              </button>
-            )}
-            {isAuthenticated && (
-              <button
-                type="button"
-                className="morph-btn morph-btn-danger"
-                style={{ '--btn-w': '212px' } as React.CSSProperties}
-                data-label="Desconectar do Spotify"
-                aria-label="Desconectar do Spotify"
-                title="Desconectar do Spotify"
-                onClick={onDisconnect}
-              >
-                {LOGOUT_ICON}
-              </button>
-            )}
-          </div>
-        )}
         <div className="site-credit">
           <a
             className="site-credit-link"

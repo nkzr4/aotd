@@ -12,6 +12,7 @@ import {
   fetchOtherAlbumsByArtist,
   fetchSpotifyIdentity,
   lookupProposedAlbumsOnSpotify,
+  normalizeKey,
   normalizeText,
   SpotifyAuthHttpError,
 } from './spotify';
@@ -19,6 +20,7 @@ import { DailyRecommendation, Env, RecommendRequest, SpotifyFinalist } from './t
 
 const RATE_WINDOW_MS = 60_000;
 const RATE_MAX_REQ = 24;
+const MAX_HISTORY_ITEMS = 120;
 const ALLOWED_COVER_HOSTS = new Set([
   'i.scdn.co',
   'mosaic.scdn.co',
@@ -27,6 +29,7 @@ const ALLOWED_COVER_HOSTS = new Set([
 ]);
 const ipHits = new Map<string, number[]>();
 const dailyCacheByAccount = new Map<string, DailyRecommendation>();
+const memoryHistoryByAccount = new Map<string, DailyRecommendation[]>();
 
 export function getCachedDailyRecommendation(
   userId: string,
@@ -49,6 +52,100 @@ export function isDailyQuotaUsed(userId: string, dateIso: string): boolean {
 
 export function resetDailyQuotaForTests(): void {
   dailyCacheByAccount.clear();
+  memoryHistoryByAccount.clear();
+}
+
+function sortHistoryNewestFirst(items: DailyRecommendation[]): DailyRecommendation[] {
+  return [...items]
+    .filter((item) => item && item.id && item.mainAlbum)
+    .sort((a, b) => (b.generatedAt ?? '').localeCompare(a.generatedAt ?? ''))
+    .slice(0, MAX_HISTORY_ITEMS);
+}
+
+async function loadUserHistory(env: Env, userId: string): Promise<DailyRecommendation[]> {
+  if (env.AOTD_STORE) {
+    try {
+      const parsed = await env.AOTD_STORE.get<DailyRecommendation[]>(`history:${userId}`, 'json');
+      if (Array.isArray(parsed)) {
+        const sorted = sortHistoryNewestFirst(parsed);
+        memoryHistoryByAccount.set(userId, sorted);
+        return sorted;
+      }
+    } catch {
+      // fallback to memory map
+    }
+  }
+  return sortHistoryNewestFirst(memoryHistoryByAccount.get(userId) ?? []);
+}
+
+async function saveUserHistory(
+  env: Env,
+  userId: string,
+  items: DailyRecommendation[]
+): Promise<DailyRecommendation[]> {
+  const sorted = sortHistoryNewestFirst(items);
+  memoryHistoryByAccount.set(userId, sorted);
+  if (env.AOTD_STORE) {
+    try {
+      await env.AOTD_STORE.put(`history:${userId}`, JSON.stringify(sorted));
+    } catch {
+      // ignore KV write errors so user response still succeeds
+    }
+  }
+  return sorted;
+}
+
+async function upsertUserHistoryItem(
+  env: Env,
+  userId: string,
+  rec: DailyRecommendation
+): Promise<DailyRecommendation[]> {
+  const existing = await loadUserHistory(env, userId);
+  const filtered = existing.filter((item) => item.id !== rec.id);
+  return saveUserHistory(env, userId, [rec, ...filtered]);
+}
+
+async function loadDailyCache(
+  env: Env,
+  userId: string,
+  dateIso: string
+): Promise<DailyRecommendation | null> {
+  const mem = getCachedDailyRecommendation(userId, dateIso);
+  if (mem) return mem;
+
+  if (env.AOTD_STORE) {
+    try {
+      const stored = await env.AOTD_STORE.get<DailyRecommendation>(
+        `daily:${userId}:${dateIso}`,
+        'json'
+      );
+      if (stored && stored.id && stored.mainAlbum) {
+        setCachedDailyRecommendation(userId, dateIso, stored);
+        return stored;
+      }
+    } catch {
+      // ignore KV read failure
+    }
+  }
+  return null;
+}
+
+async function saveDailyCache(
+  env: Env,
+  userId: string,
+  dateIso: string,
+  rec: DailyRecommendation
+): Promise<void> {
+  setCachedDailyRecommendation(userId, dateIso, rec);
+  if (env.AOTD_STORE) {
+    try {
+      await env.AOTD_STORE.put(`daily:${userId}:${dateIso}`, JSON.stringify(rec), {
+        expirationTtl: 172_800,
+      });
+    } catch {
+      // ignore KV write errors
+    }
+  }
 }
 
 function isRateLimited(ip: string): boolean {
@@ -87,10 +184,16 @@ export function buildCorsHeaders(request: Request, env: Env): Record<string, str
   }
   return {
     'Access-Control-Allow-Origin': allowOrigin,
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type',
+    'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
     'Access-Control-Max-Age': '86400',
   };
+}
+
+function extractBearerToken(request: Request): string | null {
+  const auth = request.headers.get('Authorization') ?? '';
+  const match = /^Bearer\s+(.+)$/i.exec(auth.trim());
+  return match?.[1]?.trim() || null;
 }
 
 function jsonResponse(
@@ -182,6 +285,86 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
     );
   }
 
+  if (request.method === 'GET' && path === '/api/history') {
+    if (!isOriginAllowed(request, env)) {
+      return jsonResponse({ error: 'Origem não autorizada.' }, 403, cors);
+    }
+    const token = extractBearerToken(request);
+    if (!token) {
+      return jsonResponse({ error: 'Token OAuth do Spotify ausente.' }, 401, cors);
+    }
+    try {
+      const identity = await fetchSpotifyIdentity(token);
+      const todayIso = new Date().toISOString().slice(0, 10);
+      const [history, cachedToday] = await Promise.all([
+        loadUserHistory(env, identity.userId),
+        loadDailyCache(env, identity.userId, todayIso),
+      ]);
+      const todayInHistory = history.find((item) => item.date === todayIso) ?? null;
+      return jsonResponse(
+        {
+          userId: identity.userId,
+          displayName: identity.displayName,
+          history,
+          todayCached: todayInHistory ?? cachedToday,
+        },
+        200,
+        cors
+      );
+    } catch (err) {
+      if (err instanceof SpotifyAuthHttpError) {
+        return jsonResponse({ code: err.code, error: err.message }, err.status, cors);
+      }
+      return jsonResponse(
+        { error: err instanceof Error ? err.message : 'Falha ao carregar histórico.' },
+        500,
+        cors
+      );
+    }
+  }
+
+  if (request.method === 'DELETE' && path.startsWith('/api/history/')) {
+    if (!isOriginAllowed(request, env)) {
+      return jsonResponse({ error: 'Origem não autorizada.' }, 403, cors);
+    }
+    const token = extractBearerToken(request);
+    if (!token) {
+      return jsonResponse({ error: 'Token OAuth do Spotify ausente.' }, 401, cors);
+    }
+    const rawId = path.slice('/api/history/'.length);
+    const id = decodeURIComponent(rawId).trim();
+    if (!id) {
+      return jsonResponse({ error: 'ID do histórico inválido.' }, 400, cors);
+    }
+
+    try {
+      const identity = await fetchSpotifyIdentity(token);
+      const todayIso = new Date().toISOString().slice(0, 10);
+      const existing = await loadUserHistory(env, identity.userId);
+      const target = existing.find((item) => item.id === id);
+
+      if (target && target.date === todayIso) {
+        await saveDailyCache(env, identity.userId, todayIso, target);
+      }
+
+      const updated = await saveUserHistory(
+        env,
+        identity.userId,
+        existing.filter((item) => item.id !== id)
+      );
+      return jsonResponse({ history: updated }, 200, cors);
+    } catch (err) {
+      if (err instanceof SpotifyAuthHttpError) {
+        return jsonResponse({ code: err.code, error: err.message }, err.status, cors);
+      }
+      return jsonResponse(
+        { error: err instanceof Error ? err.message : 'Falha ao excluir item do histórico.' },
+        500,
+        cors
+      );
+    }
+  }
+
   if (request.method === 'POST' && path === '/api/recommend') {
     if (!isOriginAllowed(request, env)) {
       return jsonResponse({ error: 'Origem não autorizada.' }, 403, cors);
@@ -204,15 +387,28 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
     try {
       const identity = await fetchSpotifyIdentity(payload.spotifyAccessToken);
       const todayIso = new Date().toISOString().slice(0, 10);
-      const cachedToday = getCachedDailyRecommendation(identity.userId, todayIso);
+      const cachedToday = await loadDailyCache(env, identity.userId, todayIso);
       if (cachedToday) {
+        await upsertUserHistoryItem(env, identity.userId, cachedToday);
         return jsonResponse(cachedToday, 200, cors);
+      }
+
+      const cloudHistory = await loadUserHistory(env, identity.userId);
+      const mergedExcludedIds = new Set<string>(payload.excludedAlbumIds ?? []);
+      const mergedExcludedKeys = new Set<string>(payload.excludedAlbumKeys ?? []);
+      for (const item of cloudHistory) {
+        if (item.mainAlbum.spotifyAlbumId) mergedExcludedIds.add(item.mainAlbum.spotifyAlbumId);
+        mergedExcludedKeys.add(normalizeKey(item.mainAlbum.artists[0] ?? '', item.mainAlbum.title));
+        for (const alt of item.alternatives) {
+          if (alt.spotifyAlbumId) mergedExcludedIds.add(alt.spotifyAlbumId);
+          mergedExcludedKeys.add(normalizeKey(alt.artists[0] ?? '', alt.title));
+        }
       }
 
       const oauthProfile = await collectOAuthProfile(
         payload.spotifyAccessToken,
-        payload.excludedAlbumIds ?? [],
-        payload.excludedAlbumKeys ?? [],
+        Array.from(mergedExcludedIds),
+        Array.from(mergedExcludedKeys),
         identity
       );
 
@@ -298,7 +494,8 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
           otherAlbums,
         });
 
-      setCachedDailyRecommendation(oauthProfile.userId, finalRec.date, finalRec);
+      await saveDailyCache(env, oauthProfile.userId, finalRec.date, finalRec);
+      await upsertUserHistoryItem(env, oauthProfile.userId, finalRec);
       return jsonResponse(finalRec, 200, cors);
     } catch (err) {
       if (err instanceof SpotifyAuthHttpError) {

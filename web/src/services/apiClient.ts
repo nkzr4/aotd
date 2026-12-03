@@ -51,6 +51,64 @@ export async function checkGeminiServiceStatus(): Promise<ServiceStatusResponse>
   }
 }
 
+export interface RemoteHistoryResponse {
+  userId: string;
+  displayName: string;
+  history: DailyRecommendation[];
+  todayCached: DailyRecommendation | null;
+}
+
+export async function fetchRemoteHistory(
+  spotifyAccessToken: string
+): Promise<RemoteHistoryResponse> {
+  if (!API_BASE) {
+    throw new Error('VITE_API_BASE_URL não configurado.');
+  }
+  const res = await fetch(`${API_BASE}/api/history`, {
+    method: 'GET',
+    headers: {
+      Authorization: `Bearer ${spotifyAccessToken}`,
+    },
+  });
+  const body = (await res.json()) as RemoteHistoryResponse & { error?: string; code?: string };
+  if (!res.ok) {
+    throw new ApiHttpError(
+      body.error || `Falha ao carregar histórico remoto (HTTP ${res.status}).`,
+      res.status,
+      body.code
+    );
+  }
+  return body;
+}
+
+export async function deleteRemoteHistoryItem(
+  spotifyAccessToken: string,
+  id: string
+): Promise<DailyRecommendation[]> {
+  if (!API_BASE) {
+    throw new Error('VITE_API_BASE_URL não configurado.');
+  }
+  const res = await fetch(`${API_BASE}/api/history/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+    headers: {
+      Authorization: `Bearer ${spotifyAccessToken}`,
+    },
+  });
+  const body = (await res.json()) as {
+    history?: DailyRecommendation[];
+    error?: string;
+    code?: string;
+  };
+  if (!res.ok) {
+    throw new ApiHttpError(
+      body.error || `Falha ao excluir item do histórico (HTTP ${res.status}).`,
+      res.status,
+      body.code
+    );
+  }
+  return Array.isArray(body.history) ? body.history : [];
+}
+
 export interface ApiRecommendPayload {
   source: ProfileSource;
   spotifyAccessToken: string;

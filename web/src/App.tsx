@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { FloatingNotice, FloatingToast } from './components/FloatingToast';
+import { HistoryModal } from './components/HistoryModal';
 import { HistoryView } from './components/HistoryView';
 import { RecommendationDetail } from './components/RecommendationDetail';
 import { RevealGate } from './components/RevealGate';
@@ -8,6 +9,8 @@ import { normalizeKey } from './engine/normalize';
 import {
   ApiHttpError,
   checkGeminiServiceStatus,
+  deleteRemoteHistoryItem,
+  fetchRemoteHistory,
   isWorkerConfigured,
   requestRecommendationViaApi,
   SERVICE_UNAVAILABLE_MSG,
@@ -29,6 +32,7 @@ import {
   loadHistory,
   markDailyQuotaUsed,
   saveCachedDailyRecommendation,
+  saveHistoryList,
   saveRecommendation,
 } from './services/storage';
 import { DailyRecommendation } from './types';
@@ -49,6 +53,7 @@ export const App: React.FC = () => {
   const [view, setView] = useState<AppView>('gate');
   const [activeRecId, setActiveRecId] = useState<string | null>(null);
   const [selectedHistoryId, setSelectedHistoryId] = useState<string | null>(null);
+  const [historyModalOpen, setHistoryModalOpen] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [notice, setNotice] = useState<FloatingNotice | null>(null);
   const [gateResetKey, setGateResetKey] = useState(0);
@@ -103,6 +108,45 @@ export const App: React.FC = () => {
       mounted = false;
     };
   }, []);
+
+  // Load per-account cloud history whenever a Spotify OAuth token is active
+  useEffect(() => {
+    if (!spotifyToken || !isWorkerConfigured()) return;
+    let mounted = true;
+
+    void fetchRemoteHistory(spotifyToken)
+      .then((remote) => {
+        if (!mounted) return;
+        if (remote.userId) {
+          setSpotifyUserId(remote.userId);
+        }
+        if (Array.isArray(remote.history)) {
+          const synced = saveHistoryList(remote.history);
+          setHistory(synced);
+        }
+        if (remote.todayCached) {
+          const cacheKey = remote.userId || spotifyUserId || 'spotify-default';
+          saveCachedDailyRecommendation(cacheKey, remote.todayCached);
+          markDailyQuotaUsed(cacheKey, remote.todayCached.date);
+        }
+      })
+      .catch((err) => {
+        if (!mounted) return;
+        if (
+          err instanceof ApiHttpError &&
+          (err.status === 403 || err.code === 'SPOTIFY_NOT_ALLOWLISTED')
+        ) {
+          clearSpotifyToken();
+          setSpotifyToken(null);
+          setSpotifyUserId(null);
+          triggerGateNotice(err.message || SPOTIFY_ALLOWLIST_MSG, 'Acesso restrito');
+        }
+      });
+
+    return () => {
+      mounted = false;
+    };
+  }, [spotifyToken]);
 
   const todayHistoryItem = useMemo(
     () =>
@@ -315,9 +359,19 @@ export const App: React.FC = () => {
   const handleDeleteHistoryItem = (id: string) => {
     const updated = deleteRecommendation(id, todayIso, spotifyUserId ?? 'spotify-default');
     setHistory(updated);
+
+    const token = spotifyToken ?? getStoredSpotifyToken();
+    if (token && isWorkerConfigured()) {
+      void deleteRemoteHistoryItem(token, id).catch(() => undefined);
+    }
+
     if (updated.length === 0) {
       setSelectedHistoryId(null);
       setActiveRecId(null);
+      setHistoryModalOpen(false);
+      if (view === 'detail') {
+        setView('gate');
+      }
       return;
     }
     if (selectedHistoryId === id) {
@@ -333,6 +387,7 @@ export const App: React.FC = () => {
     setSpotifyToken(null);
     setSpotifyUserId(null);
     setNotice(null);
+    setHistoryModalOpen(false);
     setGateResetKey((k) => k + 1);
     setView('gate');
   };
@@ -362,19 +417,29 @@ export const App: React.FC = () => {
       )}
 
       {view === 'detail' && activeRecommendation && (
-        <RecommendationDetail
-          recommendation={activeRecommendation}
-          onOpenHistory={() => {
-            setSelectedHistoryId(null);
-            setView('history');
-            window.scrollTo(0, 0);
-          }}
-          onBack={() => {
-            setView('gate');
-            window.scrollTo(0, 0);
-          }}
-          backLabel="Início"
-        />
+        <>
+          <RecommendationDetail
+            recommendation={activeRecommendation}
+            onOpenHistory={() => setHistoryModalOpen(true)}
+            onBack={() => {
+              setHistoryModalOpen(false);
+              setView('gate');
+              window.scrollTo(0, 0);
+            }}
+            backLabel="Início"
+          />
+          <HistoryModal
+            history={history}
+            activeId={activeRecommendation.id}
+            open={historyModalOpen}
+            onSelectId={(id) => {
+              setActiveRecId(id);
+              window.scrollTo(0, 0);
+            }}
+            onDelete={handleDeleteHistoryItem}
+            onClose={() => setHistoryModalOpen(false)}
+          />
+        </>
       )}
 
       {view === 'history' && (
