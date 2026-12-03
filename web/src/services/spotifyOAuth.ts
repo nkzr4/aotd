@@ -6,6 +6,7 @@ const VERIFIER_KEY = 'aotd_pkce_verifier_v1';
 const STATE_KEY = 'aotd_pkce_state_v1';
 const TOKEN_KEY = 'aotd_spotify_oauth_token_v1';
 const USER_ID_KEY = 'aotd_spotify_user_id_v1';
+const USER_NAME_KEY = 'aotd_spotify_user_name_v1';
 
 export const SPOTIFY_ALLOWLIST_MSG =
   'Esta conta do Spotify não está autorizada na lista de acesso (allowlist) do aplicativo. Peça ao administrador para adicionar o e-mail da sua conta no Spotify Developer Dashboard e tente novamente.';
@@ -111,6 +112,14 @@ export function getStoredSpotifyUserId(): string | null {
   }
 }
 
+export function getStoredSpotifyDisplayName(): string | null {
+  try {
+    return sessionStorage.getItem(USER_NAME_KEY);
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchAndStoreSpotifyUserId(accessToken: string): Promise<string | null> {
   try {
     const res = await fetch('https://api.spotify.com/v1/me', {
@@ -121,10 +130,14 @@ export async function fetchAndStoreSpotifyUserId(accessToken: string): Promise<s
       throw new SpotifyAllowlistError(SPOTIFY_ALLOWLIST_MSG);
     }
     if (!res.ok) return null;
-    const data = (await res.json()) as { id?: string };
+    const data = (await res.json()) as { id?: string; display_name?: string };
     const id = data.id?.trim() || null;
+    const displayName = data.display_name?.trim() || null;
     if (id) {
       sessionStorage.setItem(USER_ID_KEY, id);
+    }
+    if (displayName) {
+      sessionStorage.setItem(USER_NAME_KEY, displayName);
     }
     return id;
   } catch (err) {
@@ -139,6 +152,7 @@ export function clearSpotifyToken(): void {
   try {
     sessionStorage.removeItem(TOKEN_KEY);
     sessionStorage.removeItem(USER_ID_KEY);
+    sessionStorage.removeItem(USER_NAME_KEY);
   } catch {
     // ignore
   }

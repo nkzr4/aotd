@@ -330,4 +330,30 @@ describe('worker eligibility, matching, Gemini validator, fallback, and router',
     expect(body.code).toBe('SPOTIFY_NOT_ALLOWLISTED');
     expect(body.error).toContain('allowlist');
   });
+
+  it('validates /api/cover hosts and rejects non-Spotify image URLs', async () => {
+    const missing = await handleRequest(new Request('https://example.com/api/cover'), {});
+    expect(missing.status).toBe(400);
+
+    const untrusted = await handleRequest(
+      new Request('https://example.com/api/cover?url=https%3A%2F%2Fevil.com%2Fimg.jpg'),
+      {}
+    );
+    expect(untrusted.status).toBe(400);
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(new Uint8Array([1, 2, 3]), {
+        status: 200,
+        headers: { 'Content-Type': 'image/jpeg' },
+      })
+    );
+    const valid = await handleRequest(
+      new Request(
+        'https://example.com/api/cover?url=https%3A%2F%2Fi.scdn.co%2Fimage%2Fab67616d0000b273test'
+      ),
+      {}
+    );
+    expect(valid.status).toBe(200);
+    expect(valid.headers.get('Content-Type')).toBe('image/jpeg');
+  });
 });

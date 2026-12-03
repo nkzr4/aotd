@@ -19,6 +19,12 @@ import { DailyRecommendation, Env, RecommendRequest, SpotifyFinalist } from './t
 
 const RATE_WINDOW_MS = 60_000;
 const RATE_MAX_REQ = 24;
+const ALLOWED_COVER_HOSTS = new Set([
+  'i.scdn.co',
+  'mosaic.scdn.co',
+  'image-cdn-ak.spotifycdn.com',
+  'image-cdn-fa.spotifycdn.com',
+]);
 const ipHits = new Map<string, number[]>();
 const dailyCacheByAccount = new Map<string, DailyRecommendation>();
 
@@ -125,6 +131,46 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
   if (request.method === 'GET' && path === '/api/status') {
     const status = await checkGeminiAvailability(env);
     return jsonResponse(status, 200, cors);
+  }
+
+  if (request.method === 'GET' && path === '/api/cover') {
+    const rawCoverUrl = url.searchParams.get('url')?.trim();
+    if (!rawCoverUrl) {
+      return jsonResponse({ error: 'Parâmetro url ausente.' }, 400, cors);
+    }
+    let parsedCoverUrl: URL;
+    try {
+      parsedCoverUrl = new URL(rawCoverUrl);
+    } catch {
+      return jsonResponse({ error: 'URL de capa inválida.' }, 400, cors);
+    }
+    if (
+      parsedCoverUrl.protocol !== 'https:' ||
+      !ALLOWED_COVER_HOSTS.has(parsedCoverUrl.hostname)
+    ) {
+      return jsonResponse({ error: 'Host de capa não permitido.' }, 400, cors);
+    }
+
+    try {
+      const upstream = await fetch(parsedCoverUrl.toString(), {
+        signal: AbortSignal.timeout(8000),
+      });
+      const contentType = upstream.headers.get('Content-Type') ?? '';
+      if (!upstream.ok || !contentType.toLowerCase().startsWith('image/')) {
+        return jsonResponse({ error: 'Capa indisponível no momento.' }, 502, cors);
+      }
+      const bytes = await upstream.arrayBuffer();
+      return new Response(bytes, {
+        status: 200,
+        headers: {
+          'Content-Type': contentType,
+          'Cache-Control': 'public, max-age=86400',
+          ...cors,
+        },
+      });
+    } catch {
+      return jsonResponse({ error: 'Falha ao carregar capa do Spotify.' }, 502, cors);
+    }
   }
 
   const clientIp = request.headers.get('CF-Connecting-IP') ?? 'local';

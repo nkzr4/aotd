@@ -268,46 +268,62 @@ export const RevealGate: React.FC<RevealGateProps> = ({
       </div>
 
       <footer className="gate-footer">
-        {historyCount > 0 && onOpenHistory && (
-          <button
-            type="button"
-            className="morph-btn"
-            style={{ '--btn-w': '176px' } as React.CSSProperties}
-            data-label={`Ver histórico (${historyCount})`}
-            aria-label={`Ver histórico (${historyCount})`}
-            title={`Ver histórico (${historyCount})`}
-            onClick={onOpenHistory}
-          >
-            {HISTORY_ICON}
-          </button>
+        {((historyCount > 0 && onOpenHistory) || (!isAuthenticated && hasTodayCached) || isAuthenticated) && (
+          <div className="gate-footer-actions">
+            {historyCount > 0 && onOpenHistory && (
+              <button
+                type="button"
+                className="morph-btn"
+                style={{ '--btn-w': '176px' } as React.CSSProperties}
+                data-label={`Ver histórico (${historyCount})`}
+                aria-label={`Ver histórico (${historyCount})`}
+                title={`Ver histórico (${historyCount})`}
+                onClick={onOpenHistory}
+              >
+                {HISTORY_ICON}
+              </button>
+            )}
+            {!isAuthenticated && hasTodayCached && (
+              <button
+                type="button"
+                className="morph-btn"
+                style={{ '--btn-w': '186px' } as React.CSSProperties}
+                data-label="Conectar Spotify"
+                aria-label="Conectar Spotify"
+                title="Conectar Spotify"
+                disabled={!isSpotifyOAuthConfigured()}
+                onClick={() => void handleConnectSpotify()}
+              >
+                {SPOTIFY_ICON}
+              </button>
+            )}
+            {isAuthenticated && (
+              <button
+                type="button"
+                className="morph-btn morph-btn-danger"
+                style={{ '--btn-w': '212px' } as React.CSSProperties}
+                data-label="Desconectar do Spotify"
+                aria-label="Desconectar do Spotify"
+                title="Desconectar do Spotify"
+                onClick={onDisconnect}
+              >
+                {LOGOUT_ICON}
+              </button>
+            )}
+          </div>
         )}
-        {!isAuthenticated && hasTodayCached && (
-          <button
-            type="button"
-            className="morph-btn"
-            style={{ '--btn-w': '186px' } as React.CSSProperties}
-            data-label="Conectar Spotify"
-            aria-label="Conectar Spotify"
-            title="Conectar Spotify"
-            disabled={!isSpotifyOAuthConfigured()}
-            onClick={() => void handleConnectSpotify()}
+        <div className="site-credit">
+          <a
+            className="site-credit-link"
+            href="https://www.instagram.com/nk___sena/"
+            target="_blank"
+            rel="noopener noreferrer"
+            title="Meu Instagram"
+            aria-label="Meu Instagram (@nkzr4)"
           >
-            {SPOTIFY_ICON}
-          </button>
-        )}
-        {isAuthenticated && (
-          <button
-            type="button"
-            className="morph-btn morph-btn-danger"
-            style={{ '--btn-w': '212px' } as React.CSSProperties}
-            data-label="Desconectar do Spotify"
-            aria-label="Desconectar do Spotify"
-            title="Desconectar do Spotify"
-            onClick={onDisconnect}
-          >
-            {LOGOUT_ICON}
-          </button>
-        )}
+            @nkzr4
+          </a>
+        </div>
       </footer>
     </section>
   );

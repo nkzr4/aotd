@@ -19,6 +19,11 @@ export function isWorkerConfigured(): boolean {
   return API_BASE.length > 0;
 }
 
+export function getCoverProxyUrl(coverUrl: string): string | null {
+  if (!API_BASE || !coverUrl) return null;
+  return `${API_BASE}/api/cover?url=${encodeURIComponent(coverUrl)}`;
+}
+
 export interface ServiceStatusResponse {
   available: boolean;
   reason?: string;

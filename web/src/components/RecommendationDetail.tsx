@@ -3,6 +3,8 @@ import { DailyRecommendation } from '../types';
 import { AlbumCover3D } from './AlbumCover3D';
 import { CoverLightbox } from './CoverLightbox';
 import { ScoreRing } from './ScoreRing';
+import { SpotifyAutoplayEmbed } from './SpotifyAutoplayEmbed';
+import { StoryExportModal } from './StoryExportModal';
 
 interface RecommendationDetailProps {
   recommendation: DailyRecommendation;
@@ -24,9 +26,9 @@ function splitCriticBadges(raw: string): string[] {
     .filter(Boolean);
 }
 
-const COPY_ICON = (
-  <svg className="svgIcon" viewBox="2 1 19 22" aria-hidden="true">
-    <path d="M16 1H4a2 2 0 0 0-2 2v14h2V3h12V1Zm3 4H8a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2Zm0 16H8V7h11v14Z" />
+const EXPORT_ICON = (
+  <svg className="svgIcon" viewBox="4 1 16 22" aria-hidden="true">
+    <path d="M16 5l-1.42 1.42-1.59-1.59V16h-1.98V4.83L9.42 6.42 8 5l4-4 4 4Zm4 5v11a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V10a2 2 0 0 1 2-2h3v2H6v11h12V10h-3V8h3a2 2 0 0 1 2 2Z" />
   </svg>
 );
 
@@ -56,7 +58,7 @@ export const RecommendationDetail: React.FC<RecommendationDetailProps> = ({
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [detailsAnimKey, setDetailsAnimKey] = useState(0);
   const [barWidthPct, setBarWidthPct] = useState(0);
-  const [copied, setCopied] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
   const [lightbox, setLightbox] = useState<{ src: string; caption: string } | null>(null);
 
   const sharedGenres = new Set(
@@ -157,34 +159,17 @@ export const RecommendationDetail: React.FC<RecommendationDetailProps> = ({
     return () => cancelAnimationFrame(id);
   }, [detailsOpen, mainAlbum.scores.total]);
 
-  const handleCopySummary = async () => {
-    const lines = [
-      `Álbum do Dia (${recommendation.date})`,
-      `${mainAlbum.title} — ${mainAlbum.artists.join(', ')} (${mainAlbum.releaseYear ?? '—'}) · ${mainAlbum.scores.total}/100`,
-      `   Spotify: ${mainAlbum.spotifyUrl}`,
-      '',
-      'Sugestões Alternativas:',
-      ...alternatives.map(
-        (alt, idx) =>
-          `${idx + 1}. ${alt.title} — ${alt.artists.join(', ')} (${alt.releaseYear ?? '—'}) · ${alt.scores.total}/100\n   Spotify: ${alt.spotifyUrl}`
-      ),
-    ];
-    try {
-      await navigator.clipboard.writeText(lines.join('\n'));
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1600);
-    } catch {
-      // ignore clipboard failures
-    }
-  };
-
   const renderSpotifySlot = (
     spotifyAlbumId: string | undefined,
     spotifyUrl: string,
     title: string,
-    artist: string
+    artist: string,
+    autoplay = false
   ) => {
     if (spotifyAlbumId) {
+      if (autoplay) {
+        return <SpotifyAutoplayEmbed albumId={spotifyAlbumId} title={title} />;
+      }
       return (
         <div className="embed-slot">
           <iframe
@@ -256,15 +241,15 @@ export const RecommendationDetail: React.FC<RecommendationDetailProps> = ({
           )}
           <button
             type="button"
-            id="copy-summary"
+            id="export-story"
             className="morph-btn"
-            style={{ '--btn-w': '152px' } as React.CSSProperties}
-            data-label={copied ? 'Copiado' : 'Copiar resumo'}
-            aria-label={copied ? 'Copiado' : 'Copiar resumo'}
-            title="Copiar resumo"
-            onClick={() => void handleCopySummary()}
+            style={{ '--btn-w': '164px' } as React.CSSProperties}
+            data-label="Exportar álbum"
+            aria-label="Exportar álbum"
+            title="Exportar álbum"
+            onClick={() => setExportOpen(true)}
           >
-            {COPY_ICON}
+            {EXPORT_ICON}
           </button>
         </div>
       </header>
@@ -328,7 +313,8 @@ export const RecommendationDetail: React.FC<RecommendationDetailProps> = ({
             mainAlbum.spotifyAlbumId,
             mainAlbum.spotifyUrl,
             mainAlbum.title,
-            mainAlbum.artists.join(', ')
+            mainAlbum.artists.join(', '),
+            true
           )}
         </section>
 
@@ -578,6 +564,25 @@ export const RecommendationDetail: React.FC<RecommendationDetailProps> = ({
           })}
         </div>
       </section>
+
+      <footer className="detail-footer">
+        <a
+          className="site-credit-link"
+          href="https://www.instagram.com/nk___sena/"
+          target="_blank"
+          rel="noopener noreferrer"
+          title="Meu Instagram"
+          aria-label="Meu Instagram (@nkzr4)"
+        >
+          @nkzr4
+        </a>
+      </footer>
+
+      <StoryExportModal
+        recommendation={recommendation}
+        open={exportOpen}
+        onClose={() => setExportOpen(false)}
+      />
 
       <CoverLightbox
         src={lightbox?.src ?? null}
