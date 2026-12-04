@@ -136,7 +136,7 @@ export const RevealGate: React.FC<RevealGateProps> = ({
               <button
                 type="button"
                 className="morph-btn"
-                style={{ '--btn-w': '176px' } as React.CSSProperties}
+                style={{ '--btn-w': '190px' } as React.CSSProperties}
                 data-label={`Ver histórico (${historyCount})`}
                 aria-label={`Ver histórico (${historyCount})`}
                 title={`Ver histórico (${historyCount})`}
@@ -149,7 +149,7 @@ export const RevealGate: React.FC<RevealGateProps> = ({
               <button
                 type="button"
                 className="morph-btn"
-                style={{ '--btn-w': '186px' } as React.CSSProperties}
+                style={{ '--btn-w': '198px' } as React.CSSProperties}
                 data-label="Conectar Spotify"
                 aria-label="Conectar Spotify"
                 title="Conectar Spotify"
@@ -163,7 +163,7 @@ export const RevealGate: React.FC<RevealGateProps> = ({
               <button
                 type="button"
                 className="morph-btn morph-btn-danger"
-                style={{ '--btn-w': '212px' } as React.CSSProperties}
+                style={{ '--btn-w': '230px' } as React.CSSProperties}
                 data-label="Desconectar do Spotify"
                 aria-label="Desconectar do Spotify"
                 title="Desconectar do Spotify"

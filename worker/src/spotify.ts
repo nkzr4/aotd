@@ -1,8 +1,10 @@
 import {
+  DominantGenreStat,
   GeminiAlbumProposal,
   OAuthProfileData,
   OtherAlbumItem,
   ProfileSnapshot,
+  RecentPlayEntry,
   SpotifyFinalist,
   UserArtistSeed,
 } from './types';
@@ -241,6 +243,77 @@ async function getArtistsBatch(
   return out;
 }
 
+/**
+ * Resolves the calendar date (`YYYY-MM-DD`) for a given instant and JS `getTimezoneOffset()` value
+ * (`UTC - local` in minutes, e.g. +180 for UTC-3).
+ */
+export function resolveLocalDateIso(now: Date = new Date(), tzOffsetMinutes = 0): string {
+  const numeric = Number(tzOffsetMinutes);
+  const safeOffset = Number.isFinite(numeric)
+    ? Math.max(-840, Math.min(720, Math.trunc(numeric)))
+    : 0;
+  return new Date(now.getTime() - safeOffset * 60_000).toISOString().slice(0, 10);
+}
+
+function extractLocalDateKey(playedAt: string | undefined, tzOffsetMinutes = 0): string | null {
+  if (!playedAt) return null;
+  const ms = Date.parse(playedAt);
+  if (!Number.isFinite(ms)) return null;
+  return resolveLocalDateIso(new Date(ms), tzOffsetMinutes);
+}
+
+/**
+ * Selects all plays belonging to the last `maxActiveDays` distinct calendar days
+ * on which the user listened to music (not necessarily consecutive).
+ */
+export function selectLastNActiveDays(
+  plays: RecentPlayEntry[],
+  maxActiveDays = 7,
+  tzOffsetMinutes = 0
+): { selectedPlays: RecentPlayEntry[]; activeDays: string[] } {
+  const withDay: Array<{ play: RecentPlayEntry; day: string; ts: number }> = [];
+  for (const play of plays) {
+    const day = extractLocalDateKey(play.playedAt, tzOffsetMinutes);
+    if (!day) continue;
+    withDay.push({ play, day, ts: Date.parse(play.playedAt) });
+  }
+  const distinctDays = Array.from(new Set(withDay.map((w) => w.day))).sort((a, b) =>
+    b.localeCompare(a)
+  );
+  const activeDays = distinctDays.slice(0, Math.max(1, maxActiveDays));
+  const activeSet = new Set(activeDays);
+  const selectedPlays = withDay
+    .filter((w) => activeSet.has(w.day))
+    .sort((a, b) => b.ts - a.ts)
+    .map((w) => w.play);
+  return { selectedPlays, activeDays };
+}
+
+/**
+ * Merges cached recent plays with fresh Spotify `/recently-played` items,
+ * deduplicating by `playedAt::trackId` and retaining up to `maxActiveDays` active days.
+ */
+export function mergeRecentPlays(
+  existing: RecentPlayEntry[],
+  fresh: RecentPlayEntry[],
+  maxActiveDays = 14,
+  maxItems = 300,
+  tzOffsetMinutes = 0
+): RecentPlayEntry[] {
+  const deduped = new Map<string, RecentPlayEntry>();
+  for (const item of [...existing, ...fresh]) {
+    if (!item?.playedAt || !item?.trackId) continue;
+    if (!extractLocalDateKey(item.playedAt, tzOffsetMinutes)) continue;
+    const key = `${item.playedAt}::${item.trackId}`;
+    if (!deduped.has(key)) {
+      deduped.set(key, item);
+    }
+  }
+  const allValid = Array.from(deduped.values());
+  const { selectedPlays } = selectLastNActiveDays(allValid, maxActiveDays, tzOffsetMinutes);
+  return selectedPlays.slice(0, maxItems);
+}
+
 function normalizeWeights(raw: Map<string, number>): Record<string, number> {
   if (raw.size === 0) return {};
   const maxVal = Math.max(...raw.values());
@@ -252,21 +325,45 @@ function normalizeWeights(raw: Map<string, number>): Record<string, number> {
   return out;
 }
 
-function buildGenreProfile(
-  recentArtists: UserArtistSeed[],
-  longTermArtists: UserArtistSeed[]
-): {
+export interface BuildGenreProfileInput {
+  plays7d: RecentPlayEntry[];
+  activeDaysCount: number;
+  artistGenresById: Map<string, string[]>;
+  artistNamesById: Map<string, string>;
+  mediumTermArtists: RawSpotifyArtist[];
+  longTermArtists: RawSpotifyArtist[];
+  shortTermArtists: RawSpotifyArtist[];
+  shortTermTracks?: Array<{ artists?: Array<{ id?: string; name?: string }> }>;
+  sparse7dFallback: boolean;
+  tzOffsetMinutes?: number;
+}
+
+/**
+ * Builds the grounded genre profile:
+ * 1. Computes long-term genre baseline first (medium_term 0.45 + long_term 0.55 without skipping overlaps).
+ * 2. Aggregates active-day plays by genre (deduplicated per track play) and filters one-off noise.
+ * 3. Determines dominant 7d guideline genres by grounded play count, then filters/prioritizes recentArtists.
+ */
+export function buildGenreProfile(input: BuildGenreProfileInput): {
   weights7d: Record<string, number>;
   weightsLong: Record<string, number>;
+  dominant7dGenres: string[];
+  dominant7dGenreStats: DominantGenreStat[];
+  filteredNoiseGenresCount: number;
+  recentArtists: UserArtistSeed[];
+  longTermSeeds: UserArtistSeed[];
   frequentGenrePairs: [string, string][];
   snapshot: ProfileSnapshot;
 } {
-  const raw7d = new Map<string, number>();
+  // 1. Long-term baseline (accumulate both medium_term and long_term without skipping duplicates)
   const rawLong = new Map<string, number>();
   const cooccur = new Map<string, number>();
+  const longSeedMap = new Map<string, UserArtistSeed>();
 
   const addPairs = (genres: string[], inc: number) => {
-    const unique = Array.from(new Set(genres.map((g) => g.toLowerCase().trim()).filter(Boolean))).sort();
+    const unique = Array.from(
+      new Set(genres.map((g) => g.toLowerCase().trim()).filter(Boolean))
+    ).sort();
     for (let i = 0; i < unique.length; i += 1) {
       for (let j = i + 1; j < unique.length; j += 1) {
         const key = `${unique[i]}|||${unique[j]}`;
@@ -275,33 +372,271 @@ function buildGenreProfile(
     }
   };
 
-  recentArtists.forEach((a, idx) => {
-    const decay = 1 / (1 + 0.1 * idx);
-    const w = Math.max(1, a.playCount || 1) * decay;
-    for (const g of a.genres) {
-      const gl = g.toLowerCase().trim();
-      if (gl) raw7d.set(gl, (raw7d.get(gl) ?? 0) + w);
-    }
-    addPairs(a.genres, Math.min(3, Math.max(1, a.playCount || 1)));
-  });
+  for (const [rangeArtists, baseWeight] of [
+    [input.longTermArtists, 0.55],
+    [input.mediumTermArtists, 0.45],
+  ] as const) {
+    rangeArtists.forEach((art, idx) => {
+      const decay = 1 / (1 + 0.08 * idx);
+      const genres = Array.from(
+        new Set((art.genres ?? []).map((g) => g.toLowerCase().trim()).filter(Boolean))
+      );
+      for (const gl of genres) {
+        rawLong.set(gl, (rawLong.get(gl) ?? 0) + baseWeight * decay * 10);
+      }
+      addPairs(genres, 1);
+      if (art.id && !longSeedMap.has(art.id)) {
+        longSeedMap.set(art.id, {
+          name: art.name,
+          mbid: art.id,
+          genres,
+          playCount: Math.max(5, 30 - idx),
+        });
+      }
+    });
+  }
 
-  longTermArtists.forEach((a, idx) => {
-    const decay = 1 / (1 + 0.08 * idx);
-    const w = (10 + Math.min(20, a.playCount || 0) * 0.25) * decay;
-    for (const g of a.genres) {
-      const gl = g.toLowerCase().trim();
-      if (gl) rawLong.set(gl, (rawLong.get(gl) ?? 0) + w);
-    }
-    addPairs(a.genres, 1);
-  });
-
-  const weights7d = normalizeWeights(raw7d);
   const weightsLong = normalizeWeights(rawLong);
+  const longTermSeeds = Array.from(longSeedMap.values()).slice(0, 15);
 
+  const shortTermGenreSet = new Set<string>();
+  for (const art of input.shortTermArtists) {
+    for (const g of art.genres ?? []) {
+      const gl = g.toLowerCase().trim();
+      if (gl) shortTermGenreSet.add(gl);
+    }
+  }
+
+  // 2. Aggregate plays across the last 7 active days by genre (per track play)
+  interface GenreAgg {
+    plays: number;
+    days: Set<string>;
+    artists: Set<string>;
+  }
+  const genreAgg = new Map<string, GenreAgg>();
+  const artistPlayMeta = new Map<
+    string,
+    { id: string; name: string; count: number; days: Set<string> }
+  >();
+  let totalGenreTrackHits = 0;
+
+  const recordGenreHit = (genre: string, dayKey: string, artistIds: string[], weight = 1) => {
+    let agg = genreAgg.get(genre);
+    if (!agg) {
+      agg = { plays: 0, days: new Set<string>(), artists: new Set<string>() };
+      genreAgg.set(genre, agg);
+    }
+    agg.plays += weight;
+    agg.days.add(dayKey);
+    for (const aid of artistIds) {
+      if (aid) agg.artists.add(aid);
+    }
+    totalGenreTrackHits += weight;
+  };
+
+  for (const play of input.plays7d) {
+    const dayKey = extractLocalDateKey(play.playedAt, input.tzOffsetMinutes ?? 0) ?? 'unknown';
+    const trackGenres = new Set<string>();
+    const trackArtistIds: string[] = [];
+
+    for (const art of play.artists ?? []) {
+      if (!art.id) continue;
+      trackArtistIds.push(art.id);
+      const prev = artistPlayMeta.get(art.id);
+      if (prev) {
+        prev.count += 1;
+        prev.days.add(dayKey);
+      } else {
+        artistPlayMeta.set(art.id, {
+          id: art.id,
+          name: art.name || input.artistNamesById.get(art.id) || '',
+          count: 1,
+          days: new Set([dayKey]),
+        });
+      }
+      for (const g of input.artistGenresById.get(art.id) ?? []) {
+        const gl = g.toLowerCase().trim();
+        if (gl) trackGenres.add(gl);
+      }
+    }
+
+    for (const g of trackGenres) {
+      recordGenreHit(g, dayKey, trackArtistIds, 1);
+    }
+    if (trackGenres.size >= 2) {
+      addPairs(Array.from(trackGenres), 1);
+    }
+  }
+
+  if (input.sparse7dFallback) {
+    for (const [idx, tr] of (input.shortTermTracks ?? []).slice(0, 20).entries()) {
+      const weight = Math.max(1, 3 - Math.floor(idx / 7));
+      const trackGenres = new Set<string>();
+      const trackArtistIds: string[] = [];
+      for (const art of tr.artists ?? []) {
+        if (!art.id) continue;
+        trackArtistIds.push(art.id);
+        const prev = artistPlayMeta.get(art.id);
+        if (prev) {
+          prev.count += weight;
+          prev.days.add('short_term');
+        } else {
+          artistPlayMeta.set(art.id, {
+            id: art.id,
+            name: art.name || input.artistNamesById.get(art.id) || '',
+            count: weight,
+            days: new Set(['short_term']),
+          });
+        }
+        for (const g of input.artistGenresById.get(art.id) ?? []) {
+          const gl = g.toLowerCase().trim();
+          if (gl) trackGenres.add(gl);
+        }
+      }
+      for (const g of trackGenres) {
+        recordGenreHit(g, 'short_term', trackArtistIds, weight);
+      }
+    }
+
+    input.shortTermArtists.slice(0, 12).forEach((art, idx) => {
+      const syntheticCount = Math.max(1, Math.round(4 - idx * 0.2));
+      if (art.id && !artistPlayMeta.has(art.id)) {
+        artistPlayMeta.set(art.id, {
+          id: art.id,
+          name: art.name,
+          count: syntheticCount,
+          days: new Set(['short_term']),
+        });
+      }
+      const decay = 1 / (1 + 0.1 * idx);
+      const w = Math.max(1, Math.round(2 * decay));
+      for (const g of art.genres ?? []) {
+        const gl = g.toLowerCase().trim();
+        if (gl) recordGenreHit(gl, 'short_term', art.id ? [art.id] : [], w);
+      }
+    });
+  }
+
+  // 3. Real-affinity noise filter on 7d genres
+  const totalDenominator = Math.max(1, totalGenreTrackHits);
+  const isNoiseGenre = (g: string, agg: GenreAgg): boolean => {
+    const share = agg.plays / totalDenominator;
+    const isLowPlay = agg.plays === 1 || (agg.plays <= 2 && share < 0.08);
+    if (!isLowPlay) return false;
+    if (agg.artists.size > 1) return false;
+    if (agg.days.size > 1) return false;
+    if ((weightsLong[g] ?? 0) > 0) return false;
+    if (shortTermGenreSet.has(g)) return false;
+    return true;
+  };
+
+  let survivingEntries = Array.from(genreAgg.entries()).filter(([g, agg]) => !isNoiseGenre(g, agg));
+  let filteredNoiseGenresCount = genreAgg.size - survivingEntries.length;
+  if (survivingEntries.length === 0 && genreAgg.size > 0) {
+    // Safety guard: never drop every genre if user had only 1-off plays
+    survivingEntries = Array.from(genreAgg.entries());
+    filteredNoiseGenresCount = 0;
+  }
+
+  // 4. Play-count-first grounded score for surviving genres
+  const raw7d = new Map<string, number>();
+  const statsList: DominantGenreStat[] = survivingEntries.map(([genre, agg]) => {
+    const sharePct = Math.round((agg.plays / totalDenominator) * 1000) / 10;
+    const repeatFactor = agg.plays >= 3 ? 1.0 : agg.plays === 2 ? 0.85 : 0.65;
+    const consistencyBonus = (agg.days.size >= 2 ? 0.12 : 0) + (agg.artists.size >= 2 ? 0.1 : 0);
+    const longWeight = weightsLong[genre] ?? 0;
+    const historyBonus = 0.25 * longWeight + (shortTermGenreSet.has(genre) ? 0.08 : 0);
+    const groundedScore =
+      Math.round(agg.plays * (repeatFactor + consistencyBonus + historyBonus) * 1000) / 1000;
+    raw7d.set(genre, groundedScore);
+    return {
+      genre,
+      plays: agg.plays,
+      sharePct,
+      distinctDays: agg.days.size,
+      distinctArtists: agg.artists.size,
+      inLongTerm: longWeight > 0,
+      groundedScore,
+    };
+  });
+
+  statsList.sort((a, b) => b.groundedScore - a.groundedScore || b.plays - a.plays);
+  const weights7d = normalizeWeights(raw7d);
+
+  // 5. Select dominant guideline genres (ordered by grounded play count)
+  const dominant7dGenreStats: DominantGenreStat[] = [];
+  if (statsList.length > 0) {
+    const topPlays = Math.max(...statsList.map((s) => s.plays));
+    dominant7dGenreStats.push(statsList[0]);
+    for (const stat of statsList.slice(1)) {
+      if (dominant7dGenreStats.length >= 4) break;
+      const meetsPlayFloor = stat.plays >= Math.max(2, Math.ceil(topPlays * 0.35));
+      const meetsShareFloor = stat.sharePct >= 15;
+      if (meetsPlayFloor || meetsShareFloor) {
+        dominant7dGenreStats.push(stat);
+      }
+    }
+  }
+  const dominant7dGenres = dominant7dGenreStats.map((s) => s.genre);
+  const dominantSet = new Set(dominant7dGenres);
+
+  // 6. Filter/prioritize recentArtists using grounded & dominant 7d genres as guideline
+  const allRecentSeeds: Array<{ seed: UserArtistSeed; days: number; matchesDominant: boolean; hasSurvivingGenre: boolean }> = [];
+  for (const meta of artistPlayMeta.values()) {
+    const genres = Array.from(
+      new Set(
+        (input.artistGenresById.get(meta.id) ?? [])
+          .map((g) => g.toLowerCase().trim())
+          .filter(Boolean)
+      )
+    );
+    const hasSurvivingGenre = genres.some((g) => g in weights7d);
+    const matchesDominant = genres.some((g) => dominantSet.has(g));
+    const isIsolatedNoiseArtist =
+      genres.length > 0 && !hasSurvivingGenre && meta.count <= 1 && meta.days.size <= 1;
+    const isWeakGenreless = genres.length === 0 && meta.count < 2 && meta.days.size < 2;
+    if (isIsolatedNoiseArtist || isWeakGenreless) continue;
+
+    allRecentSeeds.push({
+      seed: {
+        name: meta.name,
+        mbid: meta.id,
+        genres,
+        playCount: meta.count,
+      },
+      days: meta.days.size,
+      matchesDominant,
+      hasSurvivingGenre,
+    });
+  }
+
+  let recentArtists = allRecentSeeds
+    .sort((a, b) => {
+      if (a.matchesDominant !== b.matchesDominant) return a.matchesDominant ? -1 : 1;
+      if (b.seed.playCount !== a.seed.playCount) return b.seed.playCount - a.seed.playCount;
+      return b.days - a.days;
+    })
+    .slice(0, 10)
+    .map((entry) => entry.seed);
+
+  if (recentArtists.length === 0 && artistPlayMeta.size > 0) {
+    recentArtists = Array.from(artistPlayMeta.values())
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 10)
+      .map((meta) => ({
+        name: meta.name,
+        mbid: meta.id,
+        genres: (input.artistGenresById.get(meta.id) ?? []).map((g) => g.toLowerCase()),
+        playCount: meta.count,
+      }));
+  }
+
+  // 7. Build grounded frequentGenrePairs (only genres surviving in weights7d or weightsLong)
   const combined = new Map<string, number>();
   for (const [g, w] of Object.entries(weights7d)) combined.set(g, (combined.get(g) ?? 0) + 0.6 * w);
   for (const [g, w] of Object.entries(weightsLong)) combined.set(g, (combined.get(g) ?? 0) + 0.4 * w);
 
+  const validGenreSet = new Set([...Object.keys(weights7d), ...Object.keys(weightsLong)]);
   const topCombined = Array.from(combined.entries())
     .sort((a, b) => b[1] - a[1])
     .slice(0, 8)
@@ -310,13 +645,16 @@ function buildGenreProfile(
   const pairScores = new Map<string, number>();
   for (const [key, cnt] of cooccur.entries()) {
     const [g1, g2] = key.split('|||');
+    if (!validGenreSet.has(g1) || !validGenreSet.has(g2)) continue;
     pairScores.set(key, cnt + (combined.get(g1) ?? 0) + (combined.get(g2) ?? 0));
   }
   for (let i = 0; i < Math.min(5, topCombined.length); i += 1) {
     for (let j = i + 1; j < Math.min(5, topCombined.length); j += 1) {
       const [g1, g2] = [topCombined[i], topCombined[j]].sort();
       const key = `${g1}|||${g2}`;
-      if (!pairScores.has(key)) pairScores.set(key, (combined.get(g1) ?? 0) + (combined.get(g2) ?? 0));
+      if (!pairScores.has(key)) {
+        pairScores.set(key, (combined.get(g1) ?? 0) + (combined.get(g2) ?? 0));
+      }
     }
   }
 
@@ -331,11 +669,17 @@ function buildGenreProfile(
   return {
     weights7d,
     weightsLong,
+    dominant7dGenres,
+    dominant7dGenreStats,
+    filteredNoiseGenresCount,
+    recentArtists,
+    longTermSeeds,
     frequentGenrePairs,
     snapshot: {
       top7dGenres: Object.keys(weights7d).slice(0, 8),
       topLongTermGenres: Object.keys(weightsLong).slice(0, 8),
       frequentGenrePairs: frequentGenrePairs.slice(0, 5),
+      activeDaysCount: input.activeDaysCount,
     },
   };
 }
@@ -357,7 +701,9 @@ export async function collectOAuthProfile(
   userToken: string,
   extraExcludedIds: string[] = [],
   extraExcludedKeys: string[] = [],
-  preloadedIdentity?: SpotifyIdentity
+  preloadedIdentity?: SpotifyIdentity,
+  cachedRecentPlays: RecentPlayEntry[] = [],
+  tzOffsetMinutes = 0
 ): Promise<OAuthProfileData> {
   const excludedAlbumIds = new Set<string>(extraExcludedIds);
   const excludedAlbumKeys = new Set<string>(extraExcludedKeys);
@@ -382,46 +728,67 @@ export async function collectOAuthProfile(
   // Validate token first with /me (reuse preloaded identity when already fetched)
   const { userId, displayName } = preloadedIdentity ?? (await fetchSpotifyIdentity(userToken));
 
-  // 1. Recently played (7-day window)
-  const recentCounts = new Map<string, { name: string; id: string; count: number }>();
-  let plays7dCount = 0;
+  // 1. Recently played (last 7 active listening days, merged with rolling cache)
+  const freshRecentPlays: RecentPlayEntry[] = [];
   try {
     const recent = await spotifyGet<{
       items?: Array<{
         played_at?: string;
         track?: {
+          id?: string;
           artists?: Array<{ id?: string; name?: string }>;
           album?: { id?: string; name?: string; artists?: Array<{ name?: string }> };
         };
       }>;
     }>('/me/player/recently-played', userToken, { limit: 50 });
 
-    const cutoff7d = Date.now() - 7 * 24 * 60 * 60 * 1000;
     for (const item of recent.items ?? []) {
       const track = item.track;
       if (!track) continue;
       recordAlbum(track.album);
-      const playedMs = item.played_at ? Date.parse(item.played_at) : Date.now();
-      const inWindow = !Number.isFinite(playedMs) || playedMs >= cutoff7d;
-      if (inWindow) plays7dCount += 1;
       for (const art of track.artists ?? []) {
         if (art.name) knownArtistNames.add(art.name);
-        if (inWindow && art.id && art.name) {
-          const prev = recentCounts.get(art.id);
-          recentCounts.set(art.id, {
-            name: art.name,
-            id: art.id,
-            count: (prev?.count ?? 0) + 1,
-          });
-        }
+      }
+      if (item.played_at && track.id) {
+        freshRecentPlays.push({
+          playedAt: item.played_at,
+          trackId: track.id,
+          artists: (track.artists ?? [])
+            .filter((a) => Boolean(a.id))
+            .map((a) => ({ id: String(a.id), name: String(a.name ?? '') })),
+          album: track.album,
+        });
       }
     }
   } catch (err) {
     if (err instanceof SpotifyAuthHttpError) throw err;
   }
 
+  for (const cachedPlay of cachedRecentPlays) {
+    recordAlbum(cachedPlay.album);
+    for (const art of cachedPlay.artists ?? []) {
+      if (art.name) knownArtistNames.add(art.name);
+    }
+  }
+
+  const mergedRecentPlays = mergeRecentPlays(
+    cachedRecentPlays,
+    freshRecentPlays,
+    14,
+    300,
+    tzOffsetMinutes
+  );
+  const { selectedPlays: plays7d, activeDays } = selectLastNActiveDays(
+    mergedRecentPlays,
+    7,
+    tzOffsetMinutes
+  );
+  const plays7dCount = plays7d.length;
+  const activeDaysCount = activeDays.length;
+
   // 2. Top artists and tracks across short, medium, long terms
   const topArtistsByRange: Record<string, RawSpotifyArtist[]> = {};
+  let shortTermTracks: Array<{ artists?: Array<{ id?: string; name?: string }> }> = [];
   for (const range of ['short_term', 'medium_term', 'long_term'] as const) {
     try {
       const res = await spotifyGet<{ items?: RawSpotifyArtist[] }>('/me/top/artists', userToken, {
@@ -447,22 +814,12 @@ export async function collectOAuthProfile(
         time_range: range,
         limit: 50,
       });
-      for (const tr of resT.items ?? []) {
+      const tracks = resT.items ?? [];
+      if (range === 'short_term') shortTermTracks = tracks;
+      for (const tr of tracks) {
         recordAlbum(tr.album);
         for (const art of tr.artists ?? []) {
           if (art.name) knownArtistNames.add(art.name);
-        }
-        if (range === 'short_term' && plays7dCount < 10) {
-          for (const art of tr.artists ?? []) {
-            if (art.id && art.name) {
-              const prev = recentCounts.get(art.id);
-              recentCounts.set(art.id, {
-                name: art.name,
-                id: art.id,
-                count: (prev?.count ?? 0) + 2,
-              });
-            }
-          }
         }
       }
     } catch (err) {
@@ -515,48 +872,64 @@ export async function collectOAuthProfile(
   }
 
   const sparse7dFallback = plays7dCount < 10;
+
+  // Fetch artist metadata for ALL unique artist IDs in plays7d (+ shortTermTracks if sparse) before slicing
+  const recentArtistIds = new Set<string>();
+  const artistNamesById = new Map<string, string>();
+  for (const play of plays7d) {
+    for (const art of play.artists ?? []) {
+      if (art.id) {
+        recentArtistIds.add(art.id);
+        if (art.name) artistNamesById.set(art.id, art.name);
+      }
+    }
+  }
   if (sparse7dFallback) {
-    (topArtistsByRange.short_term ?? []).slice(0, 12).forEach((art, idx) => {
-      if (!recentCounts.has(art.id)) {
-        recentCounts.set(art.id, {
-          name: art.name,
-          id: art.id,
-          count: Math.max(1, Math.round(4 - idx * 0.2)),
-        });
+    for (const tr of shortTermTracks.slice(0, 20)) {
+      for (const art of tr.artists ?? []) {
+        if (art.id) {
+          recentArtistIds.add(art.id);
+          if (art.name) artistNamesById.set(art.id, art.name);
+        }
       }
-    });
+    }
   }
 
-  const recentIds = Array.from(recentCounts.keys());
-  const recentArtistMap = await getArtistsBatch(recentIds, userToken);
-
-  const recentArtists: UserArtistSeed[] = Array.from(recentCounts.values())
-    .sort((a, b) => b.count - a.count)
-    .slice(0, 10)
-    .map((entry) => {
-      const artObj = recentArtistMap.get(entry.id);
-      return {
-        name: entry.name,
-        mbid: entry.id,
-        genres: (artObj?.genres ?? []).map((g) => g.toLowerCase()),
-        playCount: entry.count,
-      };
-    });
-
-  const longMap = new Map<string, UserArtistSeed>();
-  for (const range of ['long_term', 'medium_term'] as const) {
-    (topArtistsByRange[range] ?? []).forEach((art, idx) => {
-      if (!longMap.has(art.id)) {
-        longMap.set(art.id, {
-          name: art.name,
-          mbid: art.id,
-          genres: (art.genres ?? []).map((g) => g.toLowerCase()),
-          playCount: Math.max(5, 30 - idx),
-        });
-      }
-    });
+  const recentArtistMap = await getArtistsBatch(Array.from(recentArtistIds), userToken);
+  const artistGenresById = new Map<string, string[]>();
+  for (const [id, artObj] of recentArtistMap.entries()) {
+    artistGenresById.set(id, (artObj.genres ?? []).map((g) => g.toLowerCase()));
+    if (artObj.name) artistNamesById.set(id, artObj.name);
   }
-  const longTermArtists = Array.from(longMap.values()).slice(0, 15);
+  for (const art of topArtistsByRange.short_term ?? []) {
+    if (art.id && !artistGenresById.has(art.id)) {
+      artistGenresById.set(art.id, (art.genres ?? []).map((g) => g.toLowerCase()));
+      if (art.name) artistNamesById.set(art.id, art.name);
+    }
+  }
+
+  const {
+    weights7d,
+    weightsLong,
+    dominant7dGenres,
+    dominant7dGenreStats,
+    filteredNoiseGenresCount,
+    recentArtists,
+    longTermSeeds: longTermArtists,
+    frequentGenrePairs,
+    snapshot,
+  } = buildGenreProfile({
+    plays7d,
+    activeDaysCount,
+    artistGenresById,
+    artistNamesById,
+    mediumTermArtists: topArtistsByRange.medium_term ?? [],
+    longTermArtists: topArtistsByRange.long_term ?? [],
+    shortTermArtists: topArtistsByRange.short_term ?? [],
+    shortTermTracks,
+    sparse7dFallback,
+    tzOffsetMinutes,
+  });
 
   const familiarArtistIds: string[] = [];
   for (const a of [...recentArtists.slice(0, 3), ...longTermArtists.slice(0, 5)]) {
@@ -566,15 +939,11 @@ export async function collectOAuthProfile(
     if (familiarArtistIds.length >= 6) break;
   }
 
-  const { weights7d, weightsLong, frequentGenrePairs, snapshot } = buildGenreProfile(
-    recentArtists,
-    longTermArtists
-  );
-
   return {
     userId,
     label: `Spotify (${displayName})`,
     plays7dCount,
+    activeDaysCount,
     sparse7dFallback,
     recentArtists,
     longTermArtists,
@@ -584,6 +953,10 @@ export async function collectOAuthProfile(
     excludedAlbumKeys,
     weights7d,
     weightsLong,
+    dominant7dGenres,
+    dominant7dGenreStats,
+    filteredNoiseGenresCount,
+    mergedRecentPlays,
     frequentGenrePairs,
     profileSnapshot: snapshot,
     excludedSampleTitles,
@@ -594,12 +967,15 @@ export function scoreGenreFusion(
   albumGenres: string[],
   weights7d: Record<string, number>,
   weightsLong: Record<string, number>,
-  frequentPairs: [string, string][]
+  frequentPairs: [string, string][],
+  dominant7dGenres: string[] = []
 ): { score: number; matchedGenres: string[]; isFusion: boolean; note: string } {
-  const normalized = Array.from(new Set(albumGenres.map((g) => g.toLowerCase().trim()).filter(Boolean)));
+  const normalized = Array.from(
+    new Set(albumGenres.map((g) => g.toLowerCase().trim()).filter(Boolean))
+  );
   if (normalized.length === 0) {
     return {
-      score: 18,
+      score: 16,
       matchedGenres: [],
       isFusion: false,
       note: 'Alinhamento temático e estético com o perfil.',
@@ -613,7 +989,7 @@ export function scoreGenreFusion(
     const partial: number[] = [];
     for (const [g, w] of Object.entries(weights)) {
       if (g.split(/\s+/).some((t) => t.length > 3 && tokens.has(t))) {
-        partial.push(w * 0.55);
+        partial.push(w * 0.5);
       }
     }
     return partial.length > 0 ? [Math.max(...partial)] : [];
@@ -622,19 +998,27 @@ export function scoreGenreFusion(
   const m7d = collect(weights7d).sort((a, b) => b - a);
   const mLong = collect(weightsLong).sort((a, b) => b - a);
 
-  let s7d = m7d.length > 0 ? 21 * Math.min(1, m7d.slice(0, 2).reduce((a, b) => a + b, 0) / 1.35) : 0;
-  let sLong = mLong.length > 0 ? 14 * Math.min(1, mLong.slice(0, 2).reduce((a, b) => a + b, 0) / 1.35) : 0;
+  let s7d =
+    m7d.length > 0 ? 24 * Math.min(1, m7d.slice(0, 2).reduce((a, b) => a + b, 0) / 1.35) : 0;
+  let sLong =
+    mLong.length > 0 ? 16 * Math.min(1, mLong.slice(0, 2).reduce((a, b) => a + b, 0) / 1.35) : 0;
 
   const set = new Set(normalized);
+  const dominantSet = new Set(dominant7dGenres.map((g) => g.toLowerCase().trim()));
+  const matchesDominant = dominantSet.size === 0 || normalized.some((g) => dominantSet.has(g));
+  if (!matchesDominant) {
+    s7d = Math.min(15, s7d);
+  }
+
   const fusionMatch = frequentPairs.some(([a, b]) => set.has(a) && set.has(b));
   const matched = normalized.filter((g) => g in weights7d || g in weightsLong);
   const isFusion = fusionMatch || matched.length >= 2;
   if (isFusion) {
-    s7d = Math.min(21, s7d + 2.5);
-    sLong = Math.min(14, sLong + 1.5);
+    s7d = Math.min(matchesDominant ? 24 : 15, s7d + 2.5);
+    sLong = Math.min(16, sLong + 1.5);
   }
 
-  const score = Math.min(35, Math.round(s7d + sLong));
+  const score = Math.min(40, Math.round(s7d + sLong));
   const note =
     fusionMatch && matched.length >= 2
       ? `Fusão direta entre ${matched.slice(0, 2).join(' + ')} presente no seu perfil.`
@@ -649,13 +1033,13 @@ export function scoreContemporaneity(
   year: number | null,
   currentYear: number
 ): { score: number; note: string } {
-  if (year === null) return { score: 12, note: 'Ano de lançamento não informado.' };
+  if (year === null) return { score: 9, note: 'Ano de lançamento não informado.' };
   const age = Math.max(0, currentYear - year);
-  if (age <= 5) return { score: 20, note: `Lançamento recente (${year}) dentro da janela de até 5 anos.` };
-  if (age <= 10) return { score: 18, note: `Lançamento contemporâneo (${year}) da última década.` };
-  if (age <= 20) return { score: 15, note: `Disco lançado em ${year}, mantendo boa atualidade.` };
-  if (age <= 26) return { score: 13, note: `Lançado em ${year}, ponte entre catálogo e contemporâneo.` };
-  return { score: 12, note: `Clássico de catálogo (${year}) mantido competitivo pela rubrica.` };
+  if (age <= 5) return { score: 15, note: `Lançamento recente (${year}) dentro da janela de até 5 anos.` };
+  if (age <= 10) return { score: 14, note: `Lançamento contemporâneo (${year}) da última década.` };
+  if (age <= 20) return { score: 11, note: `Disco lançado em ${year}, mantendo boa atualidade.` };
+  if (age <= 26) return { score: 10, note: `Lançado em ${year}, ponte entre catálogo e contemporâneo.` };
+  return { score: 9, note: `Clássico de catálogo (${year}) mantido competitivo pela rubrica.` };
 }
 
 export const UNIVERSAL_ACCLAIMED_SEEDS: GeminiAlbumProposal[] = [
@@ -730,7 +1114,8 @@ function buildFinalist(
     genresSet,
     profile.weights7d,
     profile.weightsLong,
-    profile.frequentGenrePairs
+    profile.frequentGenrePairs,
+    profile.dominant7dGenres
   );
   const contempEval = scoreContemporaneity(releaseYear, currentYear);
   const noveltyScore = !isUnheard ? 4 : isNewArtist ? 15 : 8;

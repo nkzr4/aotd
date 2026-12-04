@@ -14,10 +14,11 @@ import {
   lookupProposedAlbumsOnSpotify,
   normalizeKey,
   normalizeText,
+  resolveLocalDateIso,
   SpotifyAuthHttpError,
   UNIVERSAL_ACCLAIMED_SEEDS,
 } from './spotify';
-import { DailyRecommendation, Env, RecommendRequest, SpotifyFinalist } from './types';
+import { DailyRecommendation, Env, RecentPlayEntry, RecommendRequest, SpotifyFinalist } from './types';
 
 const RATE_WINDOW_MS = 60_000;
 const RATE_MAX_REQ = 24;
@@ -31,6 +32,7 @@ const ALLOWED_COVER_HOSTS = new Set([
 const ipHits = new Map<string, number[]>();
 const dailyCacheByAccount = new Map<string, DailyRecommendation>();
 const memoryHistoryByAccount = new Map<string, DailyRecommendation[]>();
+const memoryRecentPlaysByAccount = new Map<string, RecentPlayEntry[]>();
 
 export function getCachedDailyRecommendation(
   userId: string,
@@ -54,6 +56,40 @@ export function isDailyQuotaUsed(userId: string, dateIso: string): boolean {
 export function resetDailyQuotaForTests(): void {
   dailyCacheByAccount.clear();
   memoryHistoryByAccount.clear();
+  memoryRecentPlaysByAccount.clear();
+}
+
+async function loadUserRecentPlays(env: Env, userId: string): Promise<RecentPlayEntry[]> {
+  if (env.AOTD_STORE) {
+    try {
+      const parsed = await env.AOTD_STORE.get<RecentPlayEntry[]>(
+        `recent_plays:${userId}`,
+        'json'
+      );
+      if (Array.isArray(parsed)) {
+        memoryRecentPlaysByAccount.set(userId, parsed);
+        return parsed;
+      }
+    } catch {
+      // fallback to memory map
+    }
+  }
+  return memoryRecentPlaysByAccount.get(userId) ?? [];
+}
+
+async function saveUserRecentPlays(
+  env: Env,
+  userId: string,
+  plays: RecentPlayEntry[]
+): Promise<void> {
+  memoryRecentPlaysByAccount.set(userId, plays);
+  if (env.AOTD_STORE) {
+    try {
+      await env.AOTD_STORE.put(`recent_plays:${userId}`, JSON.stringify(plays));
+    } catch {
+      // ignore KV write errors
+    }
+  }
 }
 
 function sortHistoryNewestFirst(items: DailyRecommendation[]): DailyRecommendation[] {
@@ -197,6 +233,13 @@ function extractBearerToken(request: Request): string | null {
   return match?.[1]?.trim() || null;
 }
 
+function parseTzOffsetMinutes(raw: unknown): number {
+  if (raw === null || raw === undefined || raw === '') return 0;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(-840, Math.min(720, Math.trunc(n)));
+}
+
 function jsonResponse(
   body: unknown,
   status: number,
@@ -296,7 +339,8 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
     }
     try {
       const identity = await fetchSpotifyIdentity(token);
-      const todayIso = new Date().toISOString().slice(0, 10);
+      const tzOffsetMinutes = parseTzOffsetMinutes(url.searchParams.get('tzOffset'));
+      const todayIso = resolveLocalDateIso(new Date(), tzOffsetMinutes);
       const [history, cachedToday] = await Promise.all([
         loadUserHistory(env, identity.userId),
         loadDailyCache(env, identity.userId, todayIso),
@@ -340,7 +384,8 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
 
     try {
       const identity = await fetchSpotifyIdentity(token);
-      const todayIso = new Date().toISOString().slice(0, 10);
+      const tzOffsetMinutes = parseTzOffsetMinutes(url.searchParams.get('tzOffset'));
+      const todayIso = resolveLocalDateIso(new Date(), tzOffsetMinutes);
       const existing = await loadUserHistory(env, identity.userId);
       const target = existing.find((item) => item.id === id);
 
@@ -387,14 +432,18 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
 
     try {
       const identity = await fetchSpotifyIdentity(payload.spotifyAccessToken);
-      const todayIso = new Date().toISOString().slice(0, 10);
+      const tzOffsetMinutes = parseTzOffsetMinutes(payload.tzOffsetMinutes);
+      const todayIso = resolveLocalDateIso(new Date(), tzOffsetMinutes);
       const cachedToday = await loadDailyCache(env, identity.userId, todayIso);
       if (cachedToday) {
         await upsertUserHistoryItem(env, identity.userId, cachedToday);
         return jsonResponse(cachedToday, 200, cors);
       }
 
-      const cloudHistory = await loadUserHistory(env, identity.userId);
+      const [cloudHistory, cachedRecentPlays] = await Promise.all([
+        loadUserHistory(env, identity.userId),
+        loadUserRecentPlays(env, identity.userId),
+      ]);
       const mergedExcludedIds = new Set<string>(payload.excludedAlbumIds ?? []);
       const mergedExcludedKeys = new Set<string>(payload.excludedAlbumKeys ?? []);
       for (const item of cloudHistory) {
@@ -410,8 +459,11 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
         payload.spotifyAccessToken,
         Array.from(mergedExcludedIds),
         Array.from(mergedExcludedKeys),
-        identity
+        identity,
+        cachedRecentPlays,
+        tzOffsetMinutes
       );
+      await saveUserRecentPlays(env, identity.userId, oauthProfile.mergedRecentPlays);
 
       // Run Stage A (Gemini acclaimed proposals) & familiar unheard albums in parallel
       const [geminiStageA, familiarAlbums] = await Promise.all([
@@ -542,6 +594,7 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
             profileSource: 'spotify_oauth',
             profileLabel: oauthProfile.label,
             otherAlbums,
+            dateIso: todayIso,
           })
         : null;
 
@@ -553,6 +606,7 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
           profileSource: 'spotify_oauth',
           profileLabel: oauthProfile.label,
           otherAlbums,
+          dateIso: todayIso,
         });
 
       await saveDailyCache(env, oauthProfile.userId, finalRec.date, finalRec);

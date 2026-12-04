@@ -1,5 +1,6 @@
 import { DailyRecommendation } from '../types';
 import { getCoverProxyUrl } from './apiClient';
+import { getLocalDateIso } from './storage';
 import { getStoredSpotifyDisplayName } from './spotifyOAuth';
 
 export const STORY_WIDTH = 1080;
@@ -33,8 +34,57 @@ export interface StoryRenderResult {
   fileName: string;
 }
 
+export interface StoryShowcaseAlbum {
+  albumId: string;
+  title: string;
+  artists: string[];
+  genres: string[];
+  releaseYear: number | null;
+  coverUrl: string;
+  fallbackCoverUrl?: string;
+  isOriginalMain: boolean;
+}
+
+export function resolveStoryAlbums(
+  rec: DailyRecommendation,
+  featuredIndex = 0
+): { featured: StoryShowcaseAlbum; secondary: StoryShowcaseAlbum[] } {
+  const all: StoryShowcaseAlbum[] = [
+    {
+      albumId: rec.mainAlbum.albumId,
+      title: rec.mainAlbum.title,
+      artists: rec.mainAlbum.artists,
+      genres: rec.mainAlbum.genres,
+      releaseYear: rec.mainAlbum.releaseYear,
+      coverUrl: rec.mainAlbum.coverUrl,
+      fallbackCoverUrl: rec.mainAlbum.fallbackCoverUrl,
+      isOriginalMain: true,
+    },
+    ...rec.alternatives.slice(0, 2).map((alt) => ({
+      albumId: alt.albumId,
+      title: alt.title,
+      artists: alt.artists,
+      genres: alt.genres,
+      releaseYear: alt.releaseYear,
+      coverUrl: alt.coverUrl,
+      fallbackCoverUrl: alt.fallbackCoverUrl,
+      isOriginalMain: false,
+    })),
+  ];
+
+  const safeIdx =
+    Number.isInteger(featuredIndex) && featuredIndex >= 0 && featuredIndex < all.length
+      ? featuredIndex
+      : 0;
+
+  return {
+    featured: all[safeIdx],
+    secondary: all.filter((_, idx) => idx !== safeIdx),
+  };
+}
+
 export function buildStoryFileName(date: string): string {
-  const safeDate = (date || new Date().toISOString().slice(0, 10)).replace(/[^0-9-]/g, '');
+  const safeDate = (date || getLocalDateIso()).replace(/[^0-9-]/g, '');
   return `album-do-dia-${safeDate || 'story'}.jpg`;
 }
 
@@ -322,7 +372,10 @@ function drawGlassCard(
   ctx.restore();
 }
 
-export async function renderStoryCardJpeg(rec: DailyRecommendation): Promise<StoryRenderResult> {
+export async function renderStoryCardJpeg(
+  rec: DailyRecommendation,
+  featuredIndex = 0
+): Promise<StoryRenderResult> {
   if (typeof document !== 'undefined' && document.fonts?.ready) {
     await document.fonts.ready.catch(() => undefined);
   }
@@ -335,7 +388,7 @@ export async function renderStoryCardJpeg(rec: DailyRecommendation): Promise<Sto
     throw new Error('Contexto de imagem 2D indisponível neste navegador.');
   }
 
-  const { mainAlbum, alternatives } = rec;
+  const { featured: mainAlbum, secondary: alternatives } = resolveStoryAlbums(rec, featuredIndex);
   const [topoImg, mainCover, ...altCovers] = await Promise.all([
     loadSvgImage(buildTopographySvgDataUrl()).catch(() => null),
     loadBestCoverImage(mainAlbum.coverUrl, mainAlbum.fallbackCoverUrl),
@@ -593,7 +646,11 @@ export async function renderStoryCardJpeg(rec: DailyRecommendation): Promise<Sto
     ctx.fillStyle = '#d7c7de';
     ctx.textAlign = 'left';
     ctx.textBaseline = 'middle';
-    ctx.fillText('SUGESTÕES ALTERNATIVAS', 64, altLabelY);
+    ctx.fillText(
+      mainAlbum.isOriginalMain ? 'SUGESTÕES ALTERNATIVAS' : 'OUTRAS SUGESTÕES DO DIA',
+      64,
+      altLabelY
+    );
     ctx.restore();
 
     altLayouts.forEach((layout, idx) => {

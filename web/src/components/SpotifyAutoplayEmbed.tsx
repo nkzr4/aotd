@@ -1,10 +1,88 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 
-interface SpotifyEmbedController {
-  addListener: (event: string, cb: () => void) => void;
+export interface SpotifyPlaybackEvent {
+  data?: {
+    isPaused?: boolean;
+  };
+}
+
+export interface SpotifyEmbedController {
+  addListener: (event: string, cb: (event?: SpotifyPlaybackEvent) => void) => void;
   play: () => void;
+  pause?: () => void;
+  togglePlay?: () => void;
   destroy?: () => void;
 }
+
+interface PlayerEntry {
+  id: string;
+  controller: SpotifyEmbedController;
+  isPlaying: boolean;
+  hasStarted: boolean;
+}
+
+export class SpotifyPlayerCoordinator {
+  private entries = new Map<string, PlayerEntry>();
+
+  register(id: string, controller: SpotifyEmbedController): void {
+    this.entries.set(id, {
+      id,
+      controller,
+      isPlaying: false,
+      hasStarted: false,
+    });
+  }
+
+  unregister(id: string): void {
+    this.entries.delete(id);
+  }
+
+  notifyPlaying(id: string): void {
+    const current = this.entries.get(id);
+    if (current) {
+      current.isPlaying = true;
+      current.hasStarted = true;
+    }
+
+    for (const [otherId, other] of this.entries.entries()) {
+      if (otherId === id) continue;
+      if (!other.isPlaying && !other.hasStarted) continue;
+      const wasPlaying = other.isPlaying;
+      other.isPlaying = false;
+      try {
+        if (typeof other.controller.pause === 'function') {
+          other.controller.pause();
+        } else if (wasPlaying && typeof other.controller.togglePlay === 'function') {
+          other.controller.togglePlay();
+        }
+      } catch {
+        // ignore cross-origin/iframe teardown errors
+      }
+    }
+  }
+
+  notifyPaused(id: string): void {
+    const current = this.entries.get(id);
+    if (current) {
+      current.isPlaying = false;
+    }
+  }
+
+  hasOtherPlaying(id: string): boolean {
+    for (const [otherId, other] of this.entries.entries()) {
+      if (otherId !== id && other.isPlaying) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  getEntry(id: string): PlayerEntry | undefined {
+    return this.entries.get(id);
+  }
+}
+
+export const spotifyPlayerCoordinator = new SpotifyPlayerCoordinator();
 
 interface SpotifyIframeApi {
   createController: (
@@ -65,10 +143,16 @@ function loadSpotifyIframeApi(): Promise<SpotifyIframeApi> {
 interface SpotifyAutoplayEmbedProps {
   albumId: string;
   title: string;
+  autoPlay?: boolean;
 }
 
-export const SpotifyAutoplayEmbed: React.FC<SpotifyAutoplayEmbedProps> = ({ albumId, title }) => {
+export const SpotifyAutoplayEmbed: React.FC<SpotifyAutoplayEmbedProps> = ({
+  albumId,
+  title,
+  autoPlay = true,
+}) => {
   const hostRef = useRef<HTMLDivElement | null>(null);
+  const playerId = useId();
   const [fallbackStatic, setFallbackStatic] = useState(false);
 
   useEffect(() => {
@@ -99,10 +183,29 @@ export const SpotifyAutoplayEmbed: React.FC<SpotifyAutoplayEmbedProps> = ({ albu
               return;
             }
             activeController = controller;
-            controller.addListener('ready', () => {
+            spotifyPlayerCoordinator.register(playerId, controller);
+
+            controller.addListener('playback_started', () => {
               if (!cancelled) {
+                spotifyPlayerCoordinator.notifyPlaying(playerId);
+              }
+            });
+
+            controller.addListener('playback_update', (event) => {
+              if (cancelled) return;
+              const isPaused = event?.data?.isPaused;
+              if (isPaused === false) {
+                spotifyPlayerCoordinator.notifyPlaying(playerId);
+              } else if (isPaused === true) {
+                spotifyPlayerCoordinator.notifyPaused(playerId);
+              }
+            });
+
+            controller.addListener('ready', () => {
+              if (!cancelled && autoPlay && !spotifyPlayerCoordinator.hasOtherPlaying(playerId)) {
                 try {
                   controller.play();
+                  spotifyPlayerCoordinator.notifyPlaying(playerId);
                 } catch {
                   // Browsers may block unmuted autoplay until user gesture
                 }
@@ -119,12 +222,13 @@ export const SpotifyAutoplayEmbed: React.FC<SpotifyAutoplayEmbedProps> = ({ albu
 
     return () => {
       cancelled = true;
+      spotifyPlayerCoordinator.unregister(playerId);
       activeController?.destroy?.();
       if (hostRef.current) {
         hostRef.current.innerHTML = '';
       }
     };
-  }, [albumId]);
+  }, [albumId, autoPlay, playerId]);
 
   return (
     <div className="embed-slot">

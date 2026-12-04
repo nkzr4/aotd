@@ -15,16 +15,22 @@ Antes de pontuar qualquer candidato, confirme que o lançamento atende a **todos
 
 ## 2. Distribuição de Pesos (0–100 pontos)
 
-### A. Afinidade de Gênero & Fusão — **máx. 35 pontos**
-Equilibra o momento imediato com a identidade musical de longo prazo:
-- **Últimos 7 dias (60% do peso → até 21 pontos):** alinhamento com os gêneros e artistas mais ouvidos na janela recente (ou `short_term` quando houver poucos plays nos últimos 7 dias).
-- **Histórico antigo (40% do peso → até 14 pontos):** alinhamento com os gêneros recorrentes de `medium_term` e `long_term`.
+### A. Afinidade de Gênero & Fusão — **máx. 40 pontos**
+Equilibra o momento imediato com a identidade musical de longo prazo, utilizando **os últimos 7 dias ativos** no Spotify (não necessariamente consecutivos — por exemplo, 7 dias distintos em que houve escuta real, mesmo espalhados por meses diferentes):
+
+1. **Estilos dominantes primeiro + filtro de afinidade real:**
+   - Primeiro, contabiliza-se o número de reproduções por estilo nos últimos 7 dias ativos para determinar qual(is) estilo(s) foi(ram) realmente mais escutado(s) (`dominant_genres_by_plays`).
+   - Estilos com apenas 1 reprodução isolada (ou 2 reproduções com `< 8%` de participação) em um único dia, por um único artista e sem presença em `short_term`, `medium_term` ou `long_term` são filtrados como ruído incidental (ex.: música avulsa enviada por outra pessoa), evitando distorcer a recomendação.
+   - Os estilos dominantes fundamentados servem como **diretriz principal** da análise dos últimos 7 dias ativos e da seleção de artistas/candidatos.
+2. **Composição da nota (máx. 40 pontos):**
+   - **Últimos 7 dias ativos (60% do peso → até 24 pontos):** alinhamento com os estilos dominantes e fundamentados dessa janela (com fallback para `short_term` quando `< 10` plays). Álbuns fora dos estilos dominantes ficam limitados a no máximo 15 pts nessa parcela.
+   - **Histórico antigo (40% do peso → até 16 pontos):** alinhamento com os gêneros recorrentes de `medium_term` (0.45) e `long_term` (0.55).
 
 **Faixas de referência:**
-- **31–35 pts:** Forte alinhamento com o momento de 7 dias + histórico antigo, **ou** uma fusão explícita de 2+ gêneros que o usuário escuta com frequência.
-- **23–30 pts:** Claro alinhamento com gêneros principais do usuário (recente ou antigo) e boa ponte estilística.
-- **14–22 pts:** Gênero adjacente ou secundário presente no perfil sem ser dominante.
-- **0–5 pts:** Gênero muito distante sem conexão por fusão com o que o usuário já escuta (deve ser evitado).
+- **35–40 pts:** Forte alinhamento com o(s) estilo(s) dominante(s) dos últimos 7 dias ativos + histórico antigo, **ou** uma fusão explícita de 2+ gêneros fundamentados no perfil.
+- **26–34 pts:** Claro alinhamento com gêneros principais do usuário (recente dominante ou histórico) e boa ponte estilística.
+- **16–25 pts:** Gênero adjacente ou secundário presente no perfil sem ser dominante nos últimos 7 dias ativos.
+- **0–6 pts:** Gênero muito distante sem conexão por fusão com o que o usuário já escuta (deve ser evitado).
 
 ---
 
@@ -43,11 +49,11 @@ Avaliada via pesquisa na web em fontes reconhecidas (**Rate Your Music (RYM)**, 
 
 ---
 
-### C. Contemporaneidade — **máx. 20 pontos**
+### C. Contemporaneidade — **máx. 15 pontos**
 Favorece lançamentos contemporâneos sem penalizar excessivamente clássicos essenciais:
-- **Últimos 10 anos (ex.: últimos 5 anos = 20 pts; 6–10 anos = 18–19 pts):** **18–20 pts**
-- **2000 a ~10 anos atrás:** **13–17 pts**
-- **Clássicos pré-2000:** **10–14 pts** (mantém clássicos altamente aclamados competitivos quando superam na crítica e na afinidade)
+- **Últimos 10 anos (ex.: últimos 5 anos = 15 pts; 6–10 anos = 13–14 pts):** **13–15 pts**
+- **2000 a ~10 anos atrás:** **10–12 pts**
+- **Clássicos pré-2000:** **8–10 pts** (mantém clássicos altamente aclamados competitivos quando superam na crítica e na afinidade)
 
 ---
 
@@ -62,7 +68,7 @@ Prioriza descobrir novos trabalhos e novos artistas:
 
 1. **Álbum do Dia (#1):**
    - Maior pontuação total (0–100) entre os candidatos verificados.
-   - Em caso de empate técnico (≤ 1 ponto), priorizar melhor avaliação crítica ou maior alinhamento com os últimos 7 dias.
+   - Em caso de empate técnico (≤ 1 ponto), priorizar melhor avaliação crítica ou maior alinhamento com os estilos dominantes dos últimos 7 dias ativos.
 2. **2 Sugestões Alternativas:**
    - Devem ser de **artistas distintos do #1 e distintos entre si**.
    - Escolhidas entre os maiores pontuadores do ranking (tipicamente ≥ 75 pts), priorizando **variedade útil**:

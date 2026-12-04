@@ -19,6 +19,7 @@ export interface RecommendRequest {
   spotifyAccessToken?: string;
   excludedAlbumIds?: string[];
   excludedAlbumKeys?: string[];
+  tzOffsetMinutes?: number;
 }
 
 export interface OtherAlbumItem {
@@ -80,10 +81,28 @@ export interface AlternativeAlbum {
   miniBriefing: string;
 }
 
+export interface RecentPlayEntry {
+  playedAt: string;
+  trackId: string;
+  artists: Array<{ id: string; name: string }>;
+  album?: { id?: string; name?: string; artists?: Array<{ name?: string }> };
+}
+
+export interface DominantGenreStat {
+  genre: string;
+  plays: number;
+  sharePct: number;
+  distinctDays: number;
+  distinctArtists: number;
+  inLongTerm: boolean;
+  groundedScore: number;
+}
+
 export interface ProfileSnapshot {
   top7dGenres: string[];
   topLongTermGenres: string[];
   frequentGenrePairs: [string, string][];
+  activeDaysCount?: number;
 }
 
 export interface DailyRecommendation {
@@ -102,6 +121,7 @@ export interface OAuthProfileData {
   userId: string;
   label: string;
   plays7dCount: number;
+  activeDaysCount: number;
   sparse7dFallback: boolean;
   recentArtists: UserArtistSeed[];
   longTermArtists: UserArtistSeed[];
@@ -111,6 +131,10 @@ export interface OAuthProfileData {
   excludedAlbumKeys: Set<string>;
   weights7d: Record<string, number>;
   weightsLong: Record<string, number>;
+  dominant7dGenres: string[];
+  dominant7dGenreStats: DominantGenreStat[];
+  filteredNoiseGenresCount: number;
+  mergedRecentPlays: RecentPlayEntry[];
   frequentGenrePairs: [string, string][];
   profileSnapshot: ProfileSnapshot;
   excludedSampleTitles: string[];

@@ -41,8 +41,38 @@ def _normalize_weights(counter: dict[str, float]) -> dict[str, float]:
     }
 
 
+def _extract_local_date_key(played_at: str | None) -> str | None:
+    dt = parse_iso_timestamp(played_at)
+    if dt is None:
+        return None
+    return dt.astimezone().strftime("%Y-%m-%d")
+
+
+def _select_last_n_active_days(
+    items: list[dict[str, Any]], max_active_days: int = 7
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Return all plays belonging to the last N distinct local active listening days (00:00–23:59)."""
+    with_day: list[tuple[str, datetime, dict[str, Any]]] = []
+    for item in items:
+        dt = parse_iso_timestamp(item.get("played_at"))
+        if dt is None:
+            continue
+        day_key = dt.astimezone().strftime("%Y-%m-%d")
+        with_day.append((day_key, dt, item))
+
+    distinct_days = sorted({d for d, _, _ in with_day}, reverse=True)
+    active_days = distinct_days[: max(1, max_active_days)]
+    active_set = set(active_days)
+    selected = [
+        item
+        for day_key, _, item in sorted(with_day, key=lambda row: row[1], reverse=True)
+        if day_key in active_set
+    ]
+    return selected, active_days
+
+
 def _update_recent_plays_cache(
-    cache_path: Path, fresh_items: list[dict[str, Any]], now: datetime
+    cache_path: Path, fresh_items: list[dict[str, Any]], max_active_days: int = 14, max_items: int = 300
 ) -> list[dict[str, Any]]:
     existing: list[dict[str, Any]] = []
     if cache_path.is_file():
@@ -53,7 +83,6 @@ def _update_recent_plays_cache(
         except json.JSONDecodeError:
             existing = []
 
-    cutoff_14d = now - timedelta(days=14)
     deduped: dict[tuple[str, str], dict[str, Any]] = {}
 
     for item in existing + fresh_items:
@@ -61,7 +90,7 @@ def _update_recent_plays_cache(
         track = item.get("track") or {}
         track_id = str(track.get("id") or "")
         dt = parse_iso_timestamp(played_at)
-        if not dt or not track_id or dt < cutoff_14d:
+        if not dt or not track_id:
             continue
         album = track.get("album") or {}
         compact = {
@@ -86,7 +115,9 @@ def _update_recent_plays_cache(
         }
         deduped[(played_at, track_id)] = compact
 
-    merged = sorted(deduped.values(), key=lambda x: x["played_at"], reverse=True)
+    merged_all = list(deduped.values())
+    merged, _ = _select_last_n_active_days(merged_all, max_active_days=max_active_days)
+    merged = merged[:max_items]
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     cache_path.write_text(json.dumps(merged, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return merged
@@ -176,17 +207,17 @@ def _build_exclusions(
 
 def _score_contemporaneity(year: int | None, current_year: int) -> float:
     if year is None:
-        return 12.0
+        return 9.0
     age = max(0, current_year - year)
     if age <= 5:
-        return 20.0
+        return 15.0
     if age <= 10:
-        return 18.5
+        return 14.0
     if age <= 20:
-        return 15.5
+        return 11.0
     if age <= 26:
-        return 13.5
-    return 12.0
+        return 10.0
+    return 9.0
 
 
 def _score_genre_fusion(
@@ -194,18 +225,20 @@ def _score_genre_fusion(
     weights_7d: dict[str, float],
     weights_long: dict[str, float],
     frequent_pairs: list[list[str]],
+    dominant_7d_genres: list[str] | None = None,
 ) -> tuple[float, list[str], bool]:
     if not artist_genres:
-        return 12.0, [], False
+        return 16.0, [], False
 
-    matched_7d = [weights_7d[g] for g in artist_genres if g in weights_7d]
-    matched_long = [weights_long[g] for g in artist_genres if g in weights_long]
+    normalized = [g.lower().strip() for g in artist_genres if g and g.strip()]
+    matched_7d = [weights_7d[g] for g in normalized if g in weights_7d]
+    matched_long = [weights_long[g] for g in normalized if g in weights_long]
 
     # Sub-token fallback for related subgenres (e.g., "indie rock" vs "alternative rock")
     if not matched_7d and weights_7d:
-        genre_tokens = set(" ".join(artist_genres).split())
+        genre_tokens = set(" ".join(normalized).split())
         partial_7d = [
-            w * 0.55
+            w * 0.5
             for g, w in weights_7d.items()
             if any(tok in genre_tokens for tok in g.split() if len(tok) > 3)
         ]
@@ -213,27 +246,32 @@ def _score_genre_fusion(
             matched_7d = [max(partial_7d)]
 
     if not matched_long and weights_long:
-        genre_tokens = set(" ".join(artist_genres).split())
+        genre_tokens = set(" ".join(normalized).split())
         partial_long = [
-            w * 0.55
+            w * 0.5
             for g, w in weights_long.items()
             if any(tok in genre_tokens for tok in g.split() if len(tok) > 3)
         ]
         if partial_long:
             matched_long = [max(partial_long)]
 
-    # 60% of 35 = 21 pts for 7d; 40% of 35 = 14 pts for long-term
-    score_7d = 21.0 * min(1.0, sum(sorted(matched_7d, reverse=True)[:2]) / 1.35) if matched_7d else 0.0
-    score_long = 14.0 * min(1.0, sum(sorted(matched_long, reverse=True)[:2]) / 1.35) if matched_long else 0.0
+    # 60% of 40 = 24 pts for 7 active days; 40% of 40 = 16 pts for long-term
+    score_7d = 24.0 * min(1.0, sum(sorted(matched_7d, reverse=True)[:2]) / 1.35) if matched_7d else 0.0
+    score_long = 16.0 * min(1.0, sum(sorted(matched_long, reverse=True)[:2]) / 1.35) if matched_long else 0.0
 
-    genre_set = set(artist_genres)
+    genre_set = set(normalized)
+    dominant_set = {g.lower().strip() for g in (dominant_7d_genres or []) if g}
+    matches_dominant = (not dominant_set) or any(g in dominant_set for g in genre_set)
+    if not matches_dominant:
+        score_7d = min(15.0, score_7d)
+
     fusion_match = any(p[0] in genre_set and p[1] in genre_set for p in frequent_pairs)
-    matched_names = [g for g in artist_genres if g in weights_7d or g in weights_long]
+    matched_names = [g for g in normalized if g in weights_7d or g in weights_long]
     if fusion_match or len(matched_names) >= 2:
-        score_7d = min(21.0, score_7d + 2.5)
-        score_long = min(14.0, score_long + 1.5)
+        score_7d = min(24.0 if matches_dominant else 15.0, score_7d + 2.5)
+        score_long = min(16.0, score_long + 1.5)
 
-    total = round(min(35.0, score_7d + score_long), 2)
+    total = round(min(40.0, score_7d + score_long), 2)
     return total, matched_names, fusion_match or (len(matched_names) >= 2)
 
 
@@ -282,11 +320,239 @@ def _add_candidate(
     key_index[norm] = album_id
 
 
+def _build_grounded_genre_profile(
+    plays_7d: list[dict[str, Any]],
+    recent_artists_map: dict[str, dict[str, Any]],
+    top_artists_by_range: dict[str, list[dict[str, Any]]],
+    top_tracks_by_range: dict[str, list[dict[str, Any]]],
+    sparse_7d: bool,
+) -> dict[str, Any]:
+    # 1. Long-term baseline (medium_term 0.45 + long_term 0.55)
+    genre_weights_long_raw: defaultdict[str, float] = defaultdict(float)
+    cooccur_counts: Counter[tuple[str, str]] = Counter()
+    for range_name, base_weight in (("medium_term", 0.45), ("long_term", 0.55)):
+        for idx, artist in enumerate(top_artists_by_range.get(range_name, [])):
+            decay = 1.0 / (1.0 + 0.08 * idx)
+            genres = sorted({g.lower().strip() for g in (artist.get("genres") or []) if g and g.strip()})
+            for genre in genres:
+                genre_weights_long_raw[genre] += base_weight * decay * 10.0
+            for g1, g2 in combinations(genres, 2):
+                cooccur_counts[(g1, g2)] += 1
+
+    weights_long = _normalize_weights(genre_weights_long_raw)
+
+    short_term_genre_set: set[str] = {
+        g.lower().strip()
+        for art in top_artists_by_range.get("short_term", [])
+        for g in (art.get("genres") or [])
+        if g and g.strip()
+    }
+
+    # 2. Aggregate plays across the last 7 active days by genre (per track play)
+    genre_plays: defaultdict[str, float] = defaultdict(float)
+    genre_days: defaultdict[str, set[str]] = defaultdict(set)
+    genre_artists: defaultdict[str, set[str]] = defaultdict(set)
+    artist_play_counts: Counter[str] = Counter()
+    artist_days: defaultdict[str, set[str]] = defaultdict(set)
+    total_genre_hits = 0.0
+
+    def _record_genre_hit(genre: str, day_key: str, artist_ids: list[str], weight: float = 1.0) -> None:
+        nonlocal total_genre_hits
+        genre_plays[genre] += weight
+        genre_days[genre].add(day_key)
+        for aid in artist_ids:
+            if aid:
+                genre_artists[genre].add(aid)
+        total_genre_hits += weight
+
+    for item in plays_7d:
+        day_key = _extract_local_date_key(item.get("played_at")) or "unknown"
+        track_genres: set[str] = set()
+        track_artist_ids: list[str] = []
+        for art in (item.get("track") or {}).get("artists") or []:
+            aid = str(art.get("id") or "")
+            if not aid:
+                continue
+            track_artist_ids.append(aid)
+            artist_play_counts[aid] += 1
+            artist_days[aid].add(day_key)
+            artist_obj = recent_artists_map.get(aid)
+            if artist_obj:
+                for g in artist_obj.get("genres") or []:
+                    gl = g.lower().strip()
+                    if gl:
+                        track_genres.add(gl)
+
+        for g in track_genres:
+            _record_genre_hit(g, day_key, track_artist_ids, 1.0)
+        for g1, g2 in combinations(sorted(track_genres), 2):
+            cooccur_counts[(g1, g2)] += 1
+
+    if sparse_7d:
+        for idx, track in enumerate(top_tracks_by_range.get("short_term", [])[:20]):
+            weight = max(1, 3 - idx // 7)
+            track_genres = set()
+            track_artist_ids = []
+            for art in track.get("artists") or []:
+                aid = str(art.get("id") or "")
+                if not aid:
+                    continue
+                track_artist_ids.append(aid)
+                artist_play_counts[aid] += weight
+                artist_days[aid].add("short_term")
+                artist_obj = recent_artists_map.get(aid)
+                if artist_obj:
+                    for g in artist_obj.get("genres") or []:
+                        gl = g.lower().strip()
+                        if gl:
+                            track_genres.add(gl)
+            for g in track_genres:
+                _record_genre_hit(g, "short_term", track_artist_ids, float(weight))
+
+        for idx, artist in enumerate(top_artists_by_range.get("short_term", [])[:15]):
+            decay = 1.0 / (1.0 + 0.1 * idx)
+            w = max(1.0, round(2.0 * decay))
+            aid = str(artist.get("id") or "")
+            if aid and aid not in artist_play_counts:
+                artist_play_counts[aid] = max(1, round(4 - idx * 0.2))
+                artist_days[aid].add("short_term")
+            for genre in artist.get("genres") or []:
+                gl = genre.lower().strip()
+                if gl:
+                    _record_genre_hit(gl, "short_term", [aid] if aid else [], w)
+
+    # 3. Real-affinity noise filter
+    denom = max(1.0, total_genre_hits)
+
+    def _is_noise(g: str) -> bool:
+        plays = genre_plays[g]
+        share = plays / denom
+        is_low_play = plays <= 1.0 or (plays <= 2.0 and share < 0.08)
+        if not is_low_play:
+            return False
+        if len(genre_artists[g]) > 1:
+            return False
+        if len(genre_days[g]) > 1:
+            return False
+        if weights_long.get(g, 0.0) > 0.0:
+            return False
+        if g in short_term_genre_set:
+            return False
+        return True
+
+    surviving_genres = [g for g in genre_plays if not _is_noise(g)]
+    filtered_noise_count = len(genre_plays) - len(surviving_genres)
+    if not surviving_genres and genre_plays:
+        surviving_genres = list(genre_plays.keys())
+        filtered_noise_count = 0
+
+    # 4. Play-count-first grounded score
+    genre_weights_7d_raw: dict[str, float] = {}
+    stats_list: list[dict[str, Any]] = []
+    for g in surviving_genres:
+        plays = genre_plays[g]
+        share_pct = round((plays / denom) * 100.0, 1)
+        repeat_factor = 1.0 if plays >= 3 else 0.85 if plays >= 2 else 0.65
+        consistency_bonus = (0.12 if len(genre_days[g]) >= 2 else 0.0) + (
+            0.10 if len(genre_artists[g]) >= 2 else 0.0
+        )
+        long_w = weights_long.get(g, 0.0)
+        history_bonus = 0.25 * long_w + (0.08 if g in short_term_genre_set else 0.0)
+        grounded_score = round(plays * (repeat_factor + consistency_bonus + history_bonus), 3)
+        genre_weights_7d_raw[g] = grounded_score
+        stats_list.append(
+            {
+                "genre": g,
+                "plays": int(round(plays)),
+                "share_pct": share_pct,
+                "distinct_days": len(genre_days[g]),
+                "distinct_artists": len(genre_artists[g]),
+                "in_long_term": long_w > 0.0,
+                "grounded_score": grounded_score,
+            }
+        )
+
+    stats_list.sort(key=lambda s: (s["grounded_score"], s["plays"]), reverse=True)
+    weights_7d = _normalize_weights(genre_weights_7d_raw)
+
+    # 5. Dominant guideline genres
+    dominant_stats: list[dict[str, Any]] = []
+    if stats_list:
+        top_plays = max(s["plays"] for s in stats_list)
+        dominant_stats.append(stats_list[0])
+        for stat in stats_list[1:]:
+            if len(dominant_stats) >= 4:
+                break
+            meets_play_floor = stat["plays"] >= max(2, int((top_plays * 0.35) + 0.999))
+            meets_share_floor = stat["share_pct"] >= 15.0
+            if meets_play_floor or meets_share_floor:
+                dominant_stats.append(stat)
+
+    dominant_genres = [s["genre"] for s in dominant_stats]
+    dominant_set = set(dominant_genres)
+
+    # 6. Grounded 7d artists guided by dominant genres
+    grounded_artists: list[tuple[bool, int, int, str]] = []
+    for aid, cnt in artist_play_counts.items():
+        art = recent_artists_map.get(aid)
+        if not art:
+            continue
+        art_genres = [g.lower().strip() for g in (art.get("genres") or []) if g and g.strip()]
+        has_surviving = any(g in weights_7d for g in art_genres)
+        matches_dominant = any(g in dominant_set for g in art_genres)
+        days_cnt = len(artist_days[aid])
+        if art_genres and not has_surviving and cnt <= 1 and days_cnt <= 1:
+            continue
+        if not art_genres and cnt < 2 and days_cnt < 2:
+            continue
+        grounded_artists.append((matches_dominant, cnt, days_cnt, aid))
+
+    grounded_artists.sort(key=lambda row: (row[0], row[1], row[2]), reverse=True)
+    top_7d_artist_ids = [row[3] for row in grounded_artists[:10]]
+    if not top_7d_artist_ids:
+        top_7d_artist_ids = [aid for aid, _ in artist_play_counts.most_common(10) if aid in recent_artists_map]
+
+    # 7. Grounded frequent genre fusion pairs
+    combined_genres: defaultdict[str, float] = defaultdict(float)
+    for g, w in weights_7d.items():
+        combined_genres[g] += 0.6 * w
+    for g, w in weights_long.items():
+        combined_genres[g] += 0.4 * w
+    valid_genre_set = set(weights_7d.keys()) | set(weights_long.keys())
+    top_overall_genres = [
+        g for g, _ in sorted(combined_genres.items(), key=lambda x: x[1], reverse=True)[:8]
+    ]
+
+    pair_scores: dict[tuple[str, str], float] = {}
+    for (g1, g2), cnt in cooccur_counts.items():
+        if g1 not in valid_genre_set or g2 not in valid_genre_set:
+            continue
+        pair_scores[(g1, g2)] = float(cnt) + combined_genres.get(g1, 0.0) + combined_genres.get(g2, 0.0)
+    for g1, g2 in combinations(top_overall_genres[:5], 2):
+        key = tuple(sorted((g1, g2)))
+        pair_scores.setdefault((key[0], key[1]), combined_genres[key[0]] + combined_genres[key[1]])
+
+    frequent_genre_pairs = [
+        [g1, g2]
+        for (g1, g2), _ in sorted(pair_scores.items(), key=lambda x: x[1], reverse=True)[:6]
+    ]
+
+    return {
+        "weights_7d": weights_7d,
+        "weights_long": weights_long,
+        "dominant_genres": dominant_genres,
+        "dominant_stats": dominant_stats,
+        "filtered_noise_count": filtered_noise_count,
+        "artist_play_counts": artist_play_counts,
+        "top_7d_artist_ids": top_7d_artist_ids,
+        "frequent_genre_pairs": frequent_genre_pairs,
+    }
+
+
 def build_profile_and_candidates(client: SpotifyClient, limit_candidates: int = 25) -> dict[str, Any]:
     now = datetime.now(timezone.utc)
-    cutoff_7d = now - timedelta(days=7)
 
-    # 1. Recently played + 7-day rolling cache
+    # 1. Recently played + rolling cache of last active listening days
     try:
         recent_resp = client.get("/me/player/recently-played", {"limit": 50})
         fresh_recent = recent_resp.get("items") or []
@@ -294,13 +560,10 @@ def build_profile_and_candidates(client: SpotifyClient, limit_candidates: int = 
         fresh_recent = []
 
     cache_path = client.root / "data" / "recent_plays_cache.json"
-    recent_cache = _update_recent_plays_cache(cache_path, fresh_recent, now)
+    recent_cache = _update_recent_plays_cache(cache_path, fresh_recent, max_active_days=14, max_items=300)
 
-    plays_7d = [
-        item
-        for item in recent_cache
-        if (dt := parse_iso_timestamp(item.get("played_at"))) is not None and dt >= cutoff_7d
-    ]
+    plays_7d, active_days = _select_last_n_active_days(recent_cache, max_active_days=7)
+    active_days_count = len(active_days)
     sparse_7d = len(plays_7d) < 10
 
     # 2. Top artists and tracks across short, medium, long terms
@@ -318,81 +581,39 @@ def build_profile_and_candidates(client: SpotifyClient, limit_candidates: int = 
         except SpotifyAPIError:
             top_tracks_by_range[time_range] = []
 
-    # Resolve artists appearing in 7-day plays (+ short_term fallback if sparse)
-    recent_artist_counts: Counter[str] = Counter()
+    # Resolve ALL artist IDs appearing in the 7 active days (+ short_term fallback if sparse)
+    all_recent_artist_ids: set[str] = set()
     for item in plays_7d:
         for art in (item.get("track") or {}).get("artists") or []:
             if art.get("id"):
-                recent_artist_counts[str(art["id"])] += 1
-
+                all_recent_artist_ids.add(str(art["id"]))
     if sparse_7d:
-        for idx, track in enumerate(top_tracks_by_range.get("short_term", [])[:20]):
-            weight = max(1, 3 - idx // 7)
+        for track in top_tracks_by_range.get("short_term", [])[:20]:
             for art in track.get("artists") or []:
                 if art.get("id"):
-                    recent_artist_counts[str(art["id"])] += weight
+                    all_recent_artist_ids.add(str(art["id"]))
 
-    recent_artists_map = client.get_artists_batch(list(recent_artist_counts.keys()))
+    recent_artists_map = client.get_artists_batch(list(all_recent_artist_ids))
+    for art in top_artists_by_range.get("short_term", []):
+        aid = str(art.get("id") or "")
+        if aid and aid not in recent_artists_map:
+            recent_artists_map[aid] = art
 
-    genre_weights_7d_raw: defaultdict[str, float] = defaultdict(float)
-    for aid, count in recent_artist_counts.items():
-        artist = recent_artists_map.get(aid)
-        if not artist:
-            continue
-        for genre in artist.get("genres") or []:
-            genre_weights_7d_raw[genre.lower()] += float(count)
-
-    if sparse_7d:
-        for idx, artist in enumerate(top_artists_by_range.get("short_term", [])[:15]):
-            decay = 1.0 / (1.0 + 0.1 * idx)
-            for genre in artist.get("genres") or []:
-                genre_weights_7d_raw[genre.lower()] += 2.0 * decay
-
-    weights_7d = _normalize_weights(genre_weights_7d_raw)
-
-    # Long-term genre weights (medium_term 0.45 + long_term 0.55)
-    genre_weights_long_raw: defaultdict[str, float] = defaultdict(float)
-    cooccur_counts: Counter[tuple[str, str]] = Counter()
-    for range_name, base_weight in (("medium_term", 0.45), ("long_term", 0.55)):
-        for idx, artist in enumerate(top_artists_by_range.get(range_name, [])):
-            decay = 1.0 / (1.0 + 0.08 * idx)
-            genres = sorted({g.lower() for g in (artist.get("genres") or []) if g})
-            for genre in genres:
-                genre_weights_long_raw[genre] += base_weight * decay * 10.0
-            for g1, g2 in combinations(genres, 2):
-                cooccur_counts[(g1, g2)] += 1
-
-    for aid, count in recent_artist_counts.items():
-        artist = recent_artists_map.get(aid)
-        if not artist:
-            continue
-        genres = sorted({g.lower() for g in (artist.get("genres") or []) if g})
-        for g1, g2 in combinations(genres, 2):
-            cooccur_counts[(g1, g2)] += min(count, 3)
-
-    weights_long = _normalize_weights(genre_weights_long_raw)
-
-    # Build frequent genre fusion pairs
-    combined_genres: defaultdict[str, float] = defaultdict(float)
-    for g, w in weights_7d.items():
-        combined_genres[g] += 0.6 * w
-    for g, w in weights_long.items():
-        combined_genres[g] += 0.4 * w
-    top_overall_genres = [
-        g for g, _ in sorted(combined_genres.items(), key=lambda x: x[1], reverse=True)[:8]
-    ]
-
-    pair_scores: dict[tuple[str, str], float] = {}
-    for (g1, g2), cnt in cooccur_counts.items():
-        pair_scores[(g1, g2)] = float(cnt) + combined_genres.get(g1, 0.0) + combined_genres.get(g2, 0.0)
-    for g1, g2 in combinations(top_overall_genres[:5], 2):
-        key = tuple(sorted((g1, g2)))
-        pair_scores.setdefault((key[0], key[1]), combined_genres[key[0]] + combined_genres[key[1]])
-
-    frequent_genre_pairs = [
-        [g1, g2]
-        for (g1, g2), _ in sorted(pair_scores.items(), key=lambda x: x[1], reverse=True)[:6]
-    ]
+    profile_calc = _build_grounded_genre_profile(
+        plays_7d=plays_7d,
+        recent_artists_map=recent_artists_map,
+        top_artists_by_range=top_artists_by_range,
+        top_tracks_by_range=top_tracks_by_range,
+        sparse_7d=sparse_7d,
+    )
+    weights_7d = profile_calc["weights_7d"]
+    weights_long = profile_calc["weights_long"]
+    dominant_7d_genres = profile_calc["dominant_genres"]
+    dominant_7d_stats = profile_calc["dominant_stats"]
+    filtered_noise_count = profile_calc["filtered_noise_count"]
+    recent_artist_counts = profile_calc["artist_play_counts"]
+    top_7d_artist_ids = profile_calc["top_7d_artist_ids"]
+    frequent_genre_pairs = profile_calc["frequent_genre_pairs"]
 
     # 3. Exclusions
     excluded_ids, excluded_keys, known_artist_ids, history_count = _build_exclusions(
@@ -440,8 +661,8 @@ def build_profile_and_candidates(client: SpotifyClient, limit_candidates: int = 
                 known_artist_ids,
             )
 
-    # 4b. Spotify Search across top 7d genres, long-term genres, and fusion pairs
-    top_7d_list = list(weights_7d.keys())[:3]
+    # 4b. Spotify Search across dominant 7d genres, long-term genres, and fusion pairs
+    top_7d_list = dominant_7d_genres[:3] if dominant_7d_genres else list(weights_7d.keys())[:3]
     top_long_list = [g for g in weights_long.keys() if g not in top_7d_list][:3]
     search_queries: list[tuple[str, str]] = []
 
@@ -473,9 +694,9 @@ def build_profile_and_candidates(client: SpotifyClient, limit_candidates: int = 
     except SpotifyAPIError:
         pass
 
-    # 4d. Unheard studio albums from a sample of top/recent artists
+    # 4d. Unheard studio albums from a sample of top/recent grounded artists
     sampled_artists: list[str] = []
-    for aid, _ in recent_artist_counts.most_common(6):
+    for aid in top_7d_artist_ids[:6]:
         if aid not in sampled_artists:
             sampled_artists.append(aid)
     for range_name in ("medium_term", "long_term"):
@@ -532,7 +753,7 @@ def build_profile_and_candidates(client: SpotifyClient, limit_candidates: int = 
         release_date = str(album.get("release_date") or "")
         release_year = extract_release_year(release_date)
         genre_score, matched_genres, is_fusion = _score_genre_fusion(
-            genres_set, weights_7d, weights_long, frequent_genre_pairs
+            genres_set, weights_7d, weights_long, frequent_genre_pairs, dominant_7d_genres
         )
         contemp_score = _score_contemporaneity(release_year, current_year)
         novelty_score = 15.0 if entry["is_new_artist"] else 8.0
@@ -587,10 +808,10 @@ def build_profile_and_candidates(client: SpotifyClient, limit_candidates: int = 
     top_7d_artists = [
         {
             "name": recent_artists_map[aid]["name"],
-            "plays_7d": cnt,
+            "plays_7d": recent_artist_counts[aid],
             "genres": recent_artists_map[aid].get("genres") or [],
         }
-        for aid, cnt in recent_artist_counts.most_common(10)
+        for aid in top_7d_artist_ids
         if aid in recent_artists_map
     ]
 
@@ -604,7 +825,11 @@ def build_profile_and_candidates(client: SpotifyClient, limit_candidates: int = 
         "profile_summary": {
             "last_7_days": {
                 "plays_count": len(plays_7d),
+                "active_days_count": active_days_count,
+                "active_days": active_days,
                 "sparse_7d_complemented_with_short_term": sparse_7d,
+                "dominant_genres_by_plays": dominant_7d_stats,
+                "filtered_noise_genres_count": filtered_noise_count,
                 "top_artists": top_7d_artists,
                 "top_genres": dict(list(weights_7d.items())[:12]),
             },

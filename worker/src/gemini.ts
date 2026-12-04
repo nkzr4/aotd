@@ -244,14 +244,15 @@ export async function proposeAcclaimedAlbumsWithGemini(
       : 'Analise o perfil real do Spotify abaixo e sugira 14 ÁLBUNS DE ESTÚDIO REAIS, COMPLETOS E ACLAMADOS pela crítica/comunidade (Rate Your Music, Album of the Year, Metacritic, Pitchfork, AllMusic) que o usuário AINDA NÃO OUVIU.',
     '',
     'REGRAS OBRIGATÓRIAS:',
-    '1. Nunca sugira coletâneas (Greatest Hits, Best Of, Anthology), EPs, singles, discos ao vivo (Live at...), trilhas sonoras genéricas, tributos, karaokê ou álbuns genéricos de streaming ("Electronic Jazz Rock", "Lo-fi Study Beats", etc.).',
-    '2. Nunca sugira nenhum álbum listado em excluded_albums_sample nem discos óbvios de artistas já muito saturados no perfil — priorize descobertas genuínas de artistas novos (10 a 12 sugestões inéditas) e artistas nunca antes escutados pelo usuário.',
-    '3. Equilibre as 14 sugestões assim:',
-    '   - ~7 lançamentos contemporâneos aclamados (últimos 5–10 anos)',
-    '   - ~4 fusões estilísticas que conectam os gêneros recentes (7 dias, peso 60%) com o histórico de longo prazo (peso 40%)',
+    '1. "Últimos 7 dias" significam os últimos 7 dias ATIVOS de escuta no Spotify (não necessariamente consecutivos). Use `dominant_7d_genres_by_plays` (ordenados por reproduções reais e afinidade fundamentada) como DIRETRIZ PRINCIPAL — ignore faixas isoladas/avulsas que alguém enviou sem recorrência no perfil.',
+    '2. Nunca sugira coletâneas (Greatest Hits, Best Of, Anthology), EPs, singles, discos ao vivo (Live at...), trilhas sonoras genéricas, tributos, karaokê ou álbuns genéricos de streaming ("Electronic Jazz Rock", "Lo-fi Study Beats", etc.).',
+    '3. Nunca sugira nenhum álbum listado em excluded_albums_sample nem discos óbvios de artistas já muito saturados no perfil — priorize descobertas genuínas de artistas novos (10 a 12 sugestões inéditas) e artistas nunca antes escutados pelo usuário.',
+    '4. Equilibre as 14 sugestões assim:',
+    '   - ~7 lançamentos contemporâneos aclamados (últimos 5–10 anos) ancorados nos estilos dominantes em `dominant_7d_genres_by_plays`',
+    '   - ~4 fusões estilísticas que conectam os gêneros dominantes dos últimos 7 dias ativos (peso 60%) com o histórico de longo prazo (peso 40%)',
     '   - ~3 clássicos essenciais (pré-2000 ou anos 2000) com avaliação crítica altíssima alinhados ao perfil',
-    '4. Use nomes EXATOS de artista e título do álbum como aparecem no Spotify.',
-    '5. Também preencha inferred_7d_genres e inferred_long_term_genres (5 a 7 estilos em inglês minúsculo cada) com base nos artistas listados.',
+    '5. Use nomes EXATOS de artista e título do álbum como aparecem no Spotify.',
+    '6. Também preencha inferred_7d_genres e inferred_long_term_genres (5 a 7 estilos em inglês minúsculo cada) com base nos artistas listados.',
     '',
     'Responda EXCLUSIVAMENTE com JSON válido no formato:',
     '{',
@@ -264,6 +265,9 @@ export async function proposeAcclaimedAlbumsWithGemini(
     '',
     'Perfil do usuário:',
     JSON.stringify({
+      active_listening_days_count: profile.activeDaysCount,
+      dominant_7d_genres_by_plays: profile.dominant7dGenreStats,
+      filtered_noise_genres_count: profile.filteredNoiseGenresCount,
       last_7_days_artists: profile.recentArtists.map((a) => ({
         name: a.name,
         plays: a.playCount,
@@ -313,6 +317,7 @@ export function validateAndAssembleGeminiResult(
     profileSource: ProfileSource;
     profileLabel: string;
     otherAlbums: OtherAlbumItem[];
+    dateIso?: string;
   }
 ): DailyRecommendation | null {
   if (!raw || typeof raw !== 'object') return null;
@@ -343,14 +348,14 @@ export function validateAndAssembleGeminiResult(
   const mainGenreAffinity = clamp(
     data.genre_fusion_affinity,
     0,
-    35,
+    40,
     mainFinalist.prelimScores.genreFusionAffinity
   );
   const mainCrit = clamp(data.critical_acclaim, 0, 30, 15);
   const mainContemp = clamp(
     data.contemporaneity,
     0,
-    20,
+    15,
     mainFinalist.prelimScores.contemporaneity
   );
   const mainNovelty = clamp(data.novelty, 0, 15, mainFinalist.prelimScores.novelty);
@@ -370,7 +375,7 @@ export function validateAndAssembleGeminiResult(
           .slice(0, 6);
 
   const now = new Date();
-  const dateStr = now.toISOString().slice(0, 10);
+  const dateStr = options.dateIso ?? now.toISOString().slice(0, 10);
 
   return {
     id: `aotd-${now.getTime()}`,
@@ -383,6 +388,9 @@ export function validateAndAssembleGeminiResult(
       top7dGenres,
       topLongTermGenres,
       frequentGenrePairs: options.profileSnapshot.frequentGenrePairs,
+      ...(options.profileSnapshot.activeDaysCount !== undefined
+        ? { activeDaysCount: options.profileSnapshot.activeDaysCount }
+        : {}),
     },
     mainAlbum: {
       albumId: mainFinalist.albumId,
@@ -426,14 +434,14 @@ export function validateAndAssembleGeminiResult(
       const altGenre = clamp(
         item.genre_fusion_affinity,
         0,
-        35,
+        40,
         finalist.prelimScores.genreFusionAffinity
       );
       const altCrit = clamp(item.critical_acclaim, 0, 30, 15);
       const altContemp = clamp(
         item.contemporaneity,
         0,
-        20,
+        15,
         finalist.prelimScores.contemporaneity
       );
       const altNov = clamp(item.novelty, 0, 15, finalist.prelimScores.novelty);
@@ -477,15 +485,16 @@ export async function curateWithGemini(
     '- alternatives: exatamente 2 sugestões alternativas de ARTISTAS DISTINTOS do #1 e entre si. Priorize álbuns com is_unheard: true; só use is_unheard: false como último recurso caso não haja finalistas inéditos suficientes de artistas distintos.',
     '',
     'RUBRICA (0–100 pts):',
-    '- genre_fusion_affinity (0–35): 60% últimos 7 dias (21 pts) + 40% histórico antigo (14 pts). Dê 31–35 para fusões diretas ou forte conexão entre momento atual e histórico.',
+    '- ATENÇÃO AOS ÚLTIMOS 7 DIAS ATIVOS: "últimos 7 dias" são os últimos 7 dias com atividade real no Spotify (não necessariamente consecutivos). `dominant_7d_genres_by_plays` mostra os estilos realmente mais reproduzidos com afinidade fundamentada (ruídos isolados/avulsos já foram filtrados) — use esses estilos dominantes como DIRETRIZ PRINCIPAL da escolha.',
+    '- genre_fusion_affinity (0–40): 60% últimos 7 dias ativos (24 pts) + 40% histórico antigo (16 pts). Dê 35–40 para discos ancorados nos estilos dominantes em `dominant_7d_genres_by_plays` e com fusão direta ou forte conexão com o histórico; álbuns fora dos estilos dominantes não devem passar de ~15 pts na parcela recente.',
     '- critical_acclaim (0–30): 27–30 para discos excepcionalmente aclamados (RYM >= 3.80, Metacritic/AOTY >= 82, Pitchfork >= 8.2/BNM); 22–26 muito bem avaliado; 16–21 sólido. REGRA DE CAUTELA: se você NÃO tiver segurança sobre a recepção crítica de um álbum específico, limite a no máximo 15 pts e não invente notas numéricas específicas.',
-    '- contemporaneity (0–20): últimos 5 anos = 20; 6–10 anos = 18–19; 2000–10 anos = 13–17; pré-2000 = 10–14.',
+    '- contemporaneity (0–15): últimos 5 anos = 15; 6–10 anos = 13–14; 2000–10 anos = 10–12; pré-2000 = 8–10.',
     '- novelty (0–15): is_new_artist true = 12–15 pts; is_new_artist false (artista conhecido, álbum inédito) = 6–10 pts.',
     '',
     'ESTILO EDITORIAL (PT-BR):',
     '- album_briefing: 3 a 4 frases detalhadas sobre sonoridade, instrumentos, produção, conceito e importância na discografia.',
     '- artist_briefing: 2 a 3 frases sobre quem é o artista/banda, origem, trajetória e relevância na cena.',
-    '- profile_connection: 2 frases conectando explicitamente os artistas/estilos dos últimos 7 dias com o histórico de longo prazo do usuário (pode citar referências reais do perfil enviado).',
+    '- profile_connection: 2 frases conectando explicitamente os estilos dominantes dos últimos 7 dias ativos com o histórico de longo prazo do usuário (pode citar referências reais do perfil enviado).',
     '- genre_fusion_note, critical_note, contemporaneity_note, novelty_note: explicações curtas e claras de 1 frase para os anéis do breakdown.',
     '- critical_sources: fontes concisas separadas por " · " (ex.: "Pitchfork · Metacritic · RYM" ou notas reais conhecidas sem inventar).',
     '- alternatives[].rationale: 1 frase explicando por que o disco está ali (ex.: clássico pré-2000, álbum inédito de artista querido, fusão).',
@@ -498,12 +507,12 @@ export async function curateWithGemini(
     '  "top_long_term_genres": ["string"],',
     '  "main_album_id": "string",',
     '  "main_genres": ["string"],',
-    '  "genre_fusion_affinity": 0..35,',
+    '  "genre_fusion_affinity": 0..40,',
     '  "genre_fusion_note": "string",',
     '  "critical_acclaim": 0..30,',
     '  "critical_note": "string",',
     '  "critical_sources": "string",',
-    '  "contemporaneity": 0..20,',
+    '  "contemporaneity": 0..15,',
     '  "contemporaneity_note": "string",',
     '  "novelty": 0..15,',
     '  "novelty_note": "string",',
@@ -514,9 +523,9 @@ export async function curateWithGemini(
     '    {',
     '      "album_id": "string",',
     '      "genres": ["string"],',
-    '      "genre_fusion_affinity": 0..35,',
+    '      "genre_fusion_affinity": 0..40,',
     '      "critical_acclaim": 0..30,',
-    '      "contemporaneity": 0..20,',
+    '      "contemporaneity": 0..15,',
     '      "novelty": 0..15,',
     '      "critical_sources": "string",',
     '      "rationale": "string",',
@@ -528,6 +537,9 @@ export async function curateWithGemini(
     'Dados do perfil e candidatos verificados:',
     JSON.stringify({
       user_profile: {
+        active_listening_days_count: profile.activeDaysCount,
+        dominant_7d_genres_by_plays: profile.dominant7dGenreStats,
+        filtered_noise_genres_count: profile.filteredNoiseGenresCount,
         last_7_days_artists: profile.recentArtists.map((a) => ({
           name: a.name,
           plays: a.playCount,

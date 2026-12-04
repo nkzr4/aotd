@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import {
   isMobileDevice,
   renderStoryCardJpeg,
+  resolveStoryAlbums,
   StoryRenderResult,
 } from '../services/storyCardRenderer';
 import { DailyRecommendation } from '../types';
@@ -47,6 +48,31 @@ export const StoryExportModal: React.FC<StoryExportModalProps> = ({
   const [savedFeedback, setSavedFeedback] = useState(false);
   const [shareHint, setShareHint] = useState<string | null>(null);
   const [retrySeed, setRetrySeed] = useState(0);
+  const [featuredIndex, setFeaturedIndex] = useState(0);
+
+  const albumChoices = [
+    {
+      index: 0,
+      title: recommendation.mainAlbum.title,
+      artist: recommendation.mainAlbum.artists[0] ?? '',
+      coverUrl: recommendation.mainAlbum.coverUrl || recommendation.mainAlbum.fallbackCoverUrl || '',
+      badge: 'Principal',
+    },
+    ...recommendation.alternatives.slice(0, 2).map((alt, idx) => ({
+      index: idx + 1,
+      title: alt.title,
+      artist: alt.artists[0] ?? '',
+      coverUrl: alt.coverUrl || alt.fallbackCoverUrl || '',
+      badge: `Alt. ${idx + 1}`,
+    })),
+  ];
+  const { featured } = resolveStoryAlbums(recommendation, featuredIndex);
+
+  useEffect(() => {
+    if (!open) return;
+    setFeaturedIndex(0);
+    setStory(null);
+  }, [open, recommendation.id]);
 
   useEffect(() => {
     if (!open) return;
@@ -57,7 +83,7 @@ export const StoryExportModal: React.FC<StoryExportModalProps> = ({
     setRendering(true);
 
     let cancelled = false;
-    renderStoryCardJpeg(recommendation)
+    renderStoryCardJpeg(recommendation, featuredIndex)
       .then((res) => {
         if (cancelled) return;
         setStory(res);
@@ -77,7 +103,7 @@ export const StoryExportModal: React.FC<StoryExportModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [open, recommendation.id, retrySeed]);
+  }, [open, recommendation.id, featuredIndex, retrySeed]);
 
   useEffect(() => {
     if (!open) return;
@@ -121,8 +147,8 @@ export const StoryExportModal: React.FC<StoryExportModalProps> = ({
         if (nav.share && (!nav.canShare || nav.canShare({ files: [file] }))) {
           await nav.share({
             files: [file],
-            title: `Álbum do Dia — ${recommendation.mainAlbum.title}`,
-            text: `${recommendation.mainAlbum.title} (${recommendation.mainAlbum.artists.join(', ')})`,
+            title: `Álbum do Dia — ${featured.title}`,
+            text: `${featured.title} (${featured.artists.join(', ')})`,
           });
           setShareHint('Compartilhamento aberto. Selecione Instagram Stories.');
           return;
@@ -172,14 +198,7 @@ export const StoryExportModal: React.FC<StoryExportModalProps> = ({
 
         <div className="export-modal-grid">
           <div className="export-preview-frame">
-            {rendering ? (
-              <div className="export-preview-state">
-                <div className="loader">
-                  <span className="loader-text">loading</span>
-                  <span className="load" />
-                </div>
-              </div>
-            ) : renderError ? (
+            {renderError ? (
               <div className="export-preview-state export-preview-error">
                 <p>{renderError}</p>
                 <button
@@ -192,12 +211,29 @@ export const StoryExportModal: React.FC<StoryExportModalProps> = ({
                 </button>
               </div>
             ) : story ? (
-              <img
-                src={story.dataUrl}
-                alt={`Prévia do Stories: ${recommendation.mainAlbum.title}`}
-                className="export-preview-img"
-              />
-            ) : null}
+              <>
+                <img
+                  src={story.dataUrl}
+                  alt={`Prévia do Stories: ${featured.title}`}
+                  className="export-preview-img"
+                />
+                {rendering && (
+                  <div className="export-preview-refreshing" aria-hidden="true">
+                    <div className="loader">
+                      <span className="loader-text">loading</span>
+                      <span className="load" />
+                    </div>
+                  </div>
+                )}
+              </>
+            ) : (
+              <div className="export-preview-state">
+                <div className="loader">
+                  <span className="loader-text">loading</span>
+                  <span className="load" />
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="export-actions-col">
@@ -206,6 +242,40 @@ export const StoryExportModal: React.FC<StoryExportModalProps> = ({
               Exportar Álbum do Dia
             </h2>
             <p className="export-sub">Formato Instagram Stories (1080 &times; 1920 px &middot; JPG)</p>
+
+            {albumChoices.length > 1 && (
+              <div className="export-picker">
+                <span className="export-picker-label">Álbum em destaque</span>
+                <div className="export-picker-grid" role="group" aria-label="Escolher álbum em destaque">
+                  {albumChoices.map((choice) => {
+                    const isSelected = featuredIndex === choice.index;
+                    return (
+                      <button
+                        key={choice.index}
+                        type="button"
+                        className={`export-picker-item ${isSelected ? 'is-selected' : ''}`}
+                        aria-pressed={isSelected}
+                        onClick={() => setFeaturedIndex(choice.index)}
+                      >
+                        {choice.coverUrl ? (
+                          <img
+                            src={choice.coverUrl}
+                            alt=""
+                            className="export-picker-thumb"
+                          />
+                        ) : (
+                          <span className="export-picker-thumb export-picker-thumb-empty" aria-hidden="true" />
+                        )}
+                        <span className="export-picker-meta">
+                          <span className="export-picker-title">{choice.title}</span>
+                          <span className="export-picker-artist">{choice.artist}</span>
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             <div className="export-buttons">
               <button

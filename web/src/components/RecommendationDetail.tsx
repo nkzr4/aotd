@@ -69,6 +69,10 @@ export const RecommendationDetail: React.FC<RecommendationDetailProps> = ({
 
   const criticBadges = splitCriticBadges(mainAlbum.criticalSources);
   const otherAlbums = (mainAlbum.otherAlbums ?? []).slice(0, 3);
+  const isLegacyRubric =
+    mainAlbum.scores.contemporaneity > 15 && mainAlbum.scores.genreFusionAffinity <= 35;
+  const genreMax = isLegacyRubric ? 35 : 40;
+  const contempMax = isLegacyRubric ? 20 : 15;
 
   // Sync editorial-bento height to hero-shell and alt-card row heights on desktop (matching save_recommendation.py)
   useEffect(() => {
@@ -167,23 +171,7 @@ export const RecommendationDetail: React.FC<RecommendationDetailProps> = ({
     autoplay = false
   ) => {
     if (spotifyAlbumId) {
-      if (autoplay) {
-        return <SpotifyAutoplayEmbed albumId={spotifyAlbumId} title={title} />;
-      }
-      return (
-        <div className="embed-slot">
-          <iframe
-            src={`https://open.spotify.com/embed/album/${spotifyAlbumId}?utm_source=generator&theme=0`}
-            width="100%"
-            height="352"
-            frameBorder="0"
-            allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture"
-            loading="lazy"
-            title={`Prévia no Spotify: ${title}`}
-          />
-          <span className="embed-tint" aria-hidden="true" />
-        </div>
-      );
+      return <SpotifyAutoplayEmbed albumId={spotifyAlbumId} title={title} autoPlay={autoplay} />;
     }
 
     return (
@@ -243,7 +231,7 @@ export const RecommendationDetail: React.FC<RecommendationDetailProps> = ({
             type="button"
             id="export-story"
             className="morph-btn"
-            style={{ '--btn-w': '164px' } as React.CSSProperties}
+            style={{ '--btn-w': '176px' } as React.CSSProperties}
             data-label="Exportar álbum"
             aria-label="Exportar álbum"
             title="Exportar álbum"
@@ -393,7 +381,7 @@ export const RecommendationDetail: React.FC<RecommendationDetailProps> = ({
             <div className="criteria-item criteria-circular">
               <ScoreRing
                 value={mainAlbum.scores.genreFusionAffinity}
-                max={35}
+                max={genreMax}
                 variant="mini"
                 animateKey={detailsAnimKey}
               />
@@ -419,7 +407,7 @@ export const RecommendationDetail: React.FC<RecommendationDetailProps> = ({
             <div className="criteria-item criteria-circular">
               <ScoreRing
                 value={mainAlbum.scores.contemporaneity}
-                max={20}
+                max={contempMax}
                 variant="mini"
                 animateKey={detailsAnimKey}
               />
@@ -464,7 +452,7 @@ export const RecommendationDetail: React.FC<RecommendationDetailProps> = ({
           <div className="section-head moment-section-head">
             <div className="moment-title-group">
               <h2>Seu Momento Musical</h2>
-              <p className="moment-sub">Últimos 7 Dias vs. Histórico</p>
+              <p className="moment-sub">Últimos 7 Dias Ativos vs. Histórico</p>
             </div>
             {sharedGenres.size > 0 && (
               <span className="shared-legend">
@@ -478,7 +466,7 @@ export const RecommendationDetail: React.FC<RecommendationDetailProps> = ({
             <div className="moment-grid">
               {profileSnapshot.top7dGenres.length > 0 && (
                 <div className="moment-col">
-                  <div className="moment-label">Últimos 7 dias</div>
+                  <div className="moment-label">Últimos 7 dias ativos</div>
                   <div className="chips">
                     {profileSnapshot.top7dGenres.map((g) => (
                       <span

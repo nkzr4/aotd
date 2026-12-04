@@ -931,12 +931,16 @@ input {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: 0;
+  padding: 0;
   box-shadow: 0 8px 22px rgba(0, 0, 0, 0.35);
   cursor: pointer;
   text-decoration: none;
   white-space: nowrap;
   transition:
     width 0.3s ease,
+    gap 0.3s ease,
+    padding 0.3s ease,
     border-radius 0.3s ease,
     background-color 0.3s ease,
     color 0.3s ease;
@@ -953,6 +957,7 @@ input {
 .morph-btn .svgIcon {
   width: 18px;
   height: 18px;
+  flex-shrink: 0;
   transition:
     width 0.3s ease,
     height 0.3s ease,
@@ -965,29 +970,29 @@ input {
 }
 
 .morph-btn::before {
-  position: absolute;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -220%);
   content: attr(data-label);
   color: var(--btn-hover-ink);
+  max-width: 0;
+  overflow: hidden;
+  opacity: 0;
+  transform: translateX(-8px);
   transition:
-    opacity 0.3s ease,
-    transform 0.3s ease,
-    font-size 0.3s ease;
-  font-size: 2px;
+    max-width 0.3s ease,
+    opacity 0.25s ease,
+    transform 0.3s ease;
+  font-size: 13px;
   font-weight: 700;
   line-height: 1;
-  opacity: 0;
   white-space: nowrap;
   pointer-events: none;
-  z-index: 2;
 }
 
 .morph-btn:hover:not(:disabled),
 .morph-btn:focus-visible:not(:disabled) {
   width: var(--btn-w, 152px);
   border-radius: 50px;
+  gap: 8px;
+  padding: 0 18px;
   background-color: var(--btn-hover-bg);
   color: var(--btn-hover-ink);
   outline: none;
@@ -995,17 +1000,17 @@ input {
 
 .morph-btn:hover:not(:disabled) .svgIcon,
 .morph-btn:focus-visible:not(:disabled) .svgIcon {
-  width: 50px;
-  height: 50px;
-  opacity: 0.92;
-  transform: translateY(34px);
+  width: 14px;
+  height: 14px;
+  opacity: 1;
+  transform: none;
 }
 
 .morph-btn:hover:not(:disabled)::before,
 .morph-btn:focus-visible:not(:disabled)::before {
-  font-size: 13px;
+  max-width: 220px;
   opacity: 1;
-  transform: translate(-50%, -55%);
+  transform: translateX(0);
 }
 
 .morph-btn.morph-btn-sm {
@@ -1018,17 +1023,21 @@ input {
   height: 15px;
 }
 
-.morph-btn.morph-btn-sm:hover:not(:disabled)::before,
-.morph-btn.morph-btn-sm:focus-visible:not(:disabled)::before {
+.morph-btn.morph-btn-sm::before {
   font-size: 12px;
-  transform: translate(-50%, -55%);
+}
+
+.morph-btn.morph-btn-sm:hover:not(:disabled),
+.morph-btn.morph-btn-sm:focus-visible:not(:disabled) {
+  gap: 6px;
+  padding: 0 14px;
 }
 
 .morph-btn.morph-btn-sm:hover:not(:disabled) .svgIcon,
 .morph-btn.morph-btn-sm:focus-visible:not(:disabled) .svgIcon {
-  width: 38px;
-  height: 38px;
-  transform: translateY(27px);
+  width: 13px;
+  height: 13px;
+  transform: none;
 }
 
 .morph-btn-danger {
@@ -2229,11 +2238,22 @@ input {
 }
 
 .export-preview-frame {
+  position: relative;
   width: 244px;
   aspect-ratio: 9 / 16;
   background: rgba(18, 9, 24, 0.72);
   box-shadow: 0 18px 42px rgba(0, 0, 0, 0.5);
   overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.export-preview-refreshing {
+  position: absolute;
+  inset: 0;
+  background: rgba(18, 9, 24, 0.56);
+  backdrop-filter: blur(4px);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2295,6 +2315,96 @@ input {
   }
 }
 
+.export-picker {
+  width: 100%;
+  max-width: 310px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.export-picker-label {
+  font-size: 0.72rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+}
+
+.export-picker-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  width: 100%;
+}
+
+.export-picker-item {
+  appearance: none;
+  background: var(--surface-alt);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  color: var(--ink);
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  min-width: 0;
+  text-align: center;
+  transition: border-color 0.2s ease, background-color 0.2s ease, transform 0.2s ease, box-shadow 0.2s ease;
+}
+
+.export-picker-item:hover {
+  border-color: rgba(56, 188, 189, 0.45);
+  transform: translateY(-2px);
+}
+
+.export-picker-item.is-selected {
+  border-color: var(--accent);
+  background: rgba(56, 188, 189, 0.16);
+  box-shadow: 0 0 0 1px rgba(56, 188, 189, 0.35);
+}
+
+.export-picker-thumb {
+  width: 44px;
+  height: 44px;
+  object-fit: cover;
+  display: block;
+  flex-shrink: 0;
+}
+
+.export-picker-thumb-empty {
+  background: linear-gradient(135deg, #691057, #38bcbd);
+}
+
+.export-picker-meta {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  min-width: 0;
+  gap: 2px;
+}
+
+.export-picker-title {
+  font-size: 0.72rem;
+  font-weight: 600;
+  line-height: 1.2;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.export-picker-artist {
+  font-size: 0.65rem;
+  line-height: 1.15;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .export-buttons {
   display: flex;
   flex-direction: column;
@@ -2318,10 +2428,10 @@ input {
     width: min(390px, calc(100vw - 24px));
     max-height: calc(100dvh - 24px);
     padding: 18px 16px 16px;
-    overflow: hidden;
+    overflow-y: auto;
     display: flex;
     flex-direction: column;
-    justify-content: center;
+    justify-content: flex-start;
   }
   .export-modal-grid {
     display: flex;
@@ -2330,15 +2440,33 @@ input {
     gap: 10px;
   }
   .export-preview-frame {
-    height: min(41dvh, 290px);
+    height: min(34dvh, 240px);
     width: auto;
     aspect-ratio: 9 / 16;
-    min-height: 155px;
+    min-height: 145px;
     max-width: 100%;
     margin: 0 auto;
   }
   .export-actions-col {
     gap: 7px;
+  }
+  .export-picker {
+    max-width: 280px;
+    gap: 5px;
+  }
+  .export-picker-grid {
+    gap: 6px;
+  }
+  .export-picker-item {
+    padding: 5px 4px;
+    gap: 4px;
+  }
+  .export-picker-thumb {
+    width: 34px;
+    height: 34px;
+  }
+  .export-picker-artist {
+    display: none;
   }
   .export-title {
     font-size: 1.18rem;

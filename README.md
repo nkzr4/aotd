@@ -32,7 +32,7 @@ A pasta `web/` traz a versão web editorial e instalável (PWA) do **Álbum do D
 
 - **Fluxo único no Gate via Spotify OAuth PKCE:** o usuário conecta sua conta (proprietário + até 4 contas na allowlist do Spotify Developer Dashboard em Development Mode) antes do botão **"Qual o álbum do dia?"** ficar disponível.
 - **Trava diária + reuso sem gasto extra:** cada conta pode gerar 1 recomendação inédita por dia (`YYYY-MM-DD`). Caso exclua a recomendação do dia no histórico e clique novamente no Gate no mesmo dia, o app restaura o resultado da primeira busca sem gastar tokens Gemini nem chamadas extras ao Spotify; em dias seguintes ou com o histórico vazio, a nova curadoria começa sem exclusões prévias.
-- **Players do Spotify + Curadoria em PT-BR:** o Worker busca candidatos inéditos no Spotify, aplica a rubrica 35/30/20/15 com `gemini-flash-latest` (failover automático), preenche players oficiais de 352px, capas em 3D e *Outros Álbuns do Artista*.
+- **Players do Spotify + Curadoria em PT-BR:** o Worker busca candidatos inéditos no Spotify (analisando os últimos 7 dias ativos de escuta com filtro de afinidade real por gênero), aplica a rubrica 40/30/15/15 com `gemini-flash-latest` (failover automático), preenche players oficiais de 352px, capas em 3D e *Outros Álbuns do Artista*.
 - **Histórico navegável local:** salvo no `localStorage`, acessível pelo rodapé do Gate e pelo cabeçalho das recomendações.
 
 ### 1. Subir o Micro-Proxy (Cloudflare Workers — R$ 0)

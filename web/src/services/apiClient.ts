@@ -1,4 +1,5 @@
 import { DailyRecommendation, ProfileSource } from '../types';
+import { getLocalTzOffsetMinutes } from './storage';
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL ?? '').trim().replace(/\/+$/, '');
 
@@ -64,12 +65,16 @@ export async function fetchRemoteHistory(
   if (!API_BASE) {
     throw new Error('VITE_API_BASE_URL não configurado.');
   }
-  const res = await fetch(`${API_BASE}/api/history`, {
-    method: 'GET',
-    headers: {
-      Authorization: `Bearer ${spotifyAccessToken}`,
-    },
-  });
+  const tzOffset = getLocalTzOffsetMinutes();
+  const res = await fetch(
+    `${API_BASE}/api/history?tzOffset=${encodeURIComponent(String(tzOffset))}`,
+    {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${spotifyAccessToken}`,
+      },
+    }
+  );
   const body = (await res.json()) as RemoteHistoryResponse & { error?: string; code?: string };
   if (!res.ok) {
     throw new ApiHttpError(
@@ -88,12 +93,16 @@ export async function deleteRemoteHistoryItem(
   if (!API_BASE) {
     throw new Error('VITE_API_BASE_URL não configurado.');
   }
-  const res = await fetch(`${API_BASE}/api/history/${encodeURIComponent(id)}`, {
-    method: 'DELETE',
-    headers: {
-      Authorization: `Bearer ${spotifyAccessToken}`,
-    },
-  });
+  const tzOffset = getLocalTzOffsetMinutes();
+  const res = await fetch(
+    `${API_BASE}/api/history/${encodeURIComponent(id)}?tzOffset=${encodeURIComponent(String(tzOffset))}`,
+    {
+      method: 'DELETE',
+      headers: {
+        Authorization: `Bearer ${spotifyAccessToken}`,
+      },
+    }
+  );
   const body = (await res.json()) as {
     history?: DailyRecommendation[];
     error?: string;
@@ -114,6 +123,7 @@ export interface ApiRecommendPayload {
   spotifyAccessToken: string;
   excludedAlbumIds?: string[];
   excludedAlbumKeys?: string[];
+  tzOffsetMinutes?: number;
 }
 
 export async function requestRecommendationViaApi(
@@ -125,7 +135,10 @@ export async function requestRecommendationViaApi(
   const res = await fetch(`${API_BASE}/api/recommend`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
+    body: JSON.stringify({
+      ...payload,
+      tzOffsetMinutes: payload.tzOffsetMinutes ?? getLocalTzOffsetMinutes(),
+    }),
   });
   const body = (await res.json()) as DailyRecommendation & { error?: string; code?: string };
   if (!res.ok) {

@@ -21,6 +21,7 @@ export function buildFallbackRecommendation(
     profileSource: ProfileSource;
     profileLabel: string;
     otherAlbums: OtherAlbumItem[];
+    dateIso?: string;
   }
 ): DailyRecommendation {
   const currentYear = new Date().getUTCFullYear();
@@ -60,7 +61,7 @@ export function buildFallbackRecommendation(
   const mainCrit = estimateFallbackCritical(main);
   const mainTotal = main.prelimScores.prelimTotal + mainCrit;
   const now = new Date();
-  const dateStr = now.toISOString().slice(0, 10);
+  const dateStr = options.dateIso ?? now.toISOString().slice(0, 10);
 
   const mainArtistsStr = main.artists.join(', ');
   const genresStr = main.genres.slice(0, 3).join(', ') || 'estética autoral';

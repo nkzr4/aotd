@@ -34,9 +34,9 @@ Execute o script [fetch_profile.py](./scripts/fetch_profile.py) via `/home/nkzr4
 ```
 
 O script retorna um JSON contendo:
-- `profile_summary.last_7_days`: artistas, gêneros e contagem de plays nos últimos 7 dias (com fallback para `short_term` se `< 10` plays).
+- `profile_summary.last_7_days`: análise dos **últimos 7 dias ativos** de escuta no Spotify (não necessariamente consecutivos), com `active_days_count`, `dominant_genres_by_plays` (estilos mais reproduzidos com afinidade fundamentada, após filtro de ruídos isolados/avulsos), `filtered_noise_genres_count`, artistas guiados pelos estilos dominantes e contagem de plays (com fallback para `short_term` se `< 10` plays).
 - `profile_summary.long_term`: artistas e gêneros recorrentes de médio/longo prazo.
-- `profile_summary.frequent_genre_pairs`: combinações frequentes de gêneros para detectar fusões alinhadas ao perfil.
+- `profile_summary.frequent_genre_pairs`: combinações frequentes e fundamentadas de gêneros para detectar fusões alinhadas ao perfil.
 - `candidates`: até 25 álbuns de estúdio elegíveis e inéditos para o usuário, já filtrados contra biblioteca, histórico recente e `data/history.json`, com `cover_url`, `spotify_url` e `preliminary_scores`.
 
 ---
@@ -58,9 +58,9 @@ O script retorna um JSON contendo:
 
 ### Passo 3 — Pontuar e Selecionar (#1 + 2 Alternativas)
 1. Aplique a pontuação **0–100** de [scoring_rubric.md](./references/scoring_rubric.md):
-   - **Afinidade de Gênero & Fusão (35 pts):** 60% últimos 7 dias (21 pts) + 40% histórico antigo (14 pts).
+   - **Afinidade de Gênero & Fusão (40 pts):** 60% últimos 7 dias ativos (24 pts, guiado por `dominant_genres_by_plays` com afinidade real fundamentada) + 40% histórico antigo (16 pts).
    - **Avaliação Crítica / Comunidade (30 pts):** calibrada pelas fontes pesquisadas.
-   - **Contemporaneidade (20 pts):** favorece últimos 5–10 anos, mantendo clássicos aclamados competitivos.
+   - **Contemporaneidade (15 pts):** favorece últimos 5–10 anos, mantendo clássicos aclamados competitivos.
    - **Novidade & Descoberta (15 pts):** bônus para artistas novos; artistas conhecidos apenas se o álbum for inédito.
 2. Escolha:
    - **#1 — Álbum do Dia:** maior pontuação total.
@@ -91,11 +91,11 @@ Monte um JSON no formato esperado por [save_recommendation.py](./scripts/save_re
     "is_new_artist": true,
     "critical_sources": "RYM 3.85/5 · AOTY 84 · Pitchfork 8.3",
     "scores": {
-      "genre_fusion_affinity": 32,
+      "genre_fusion_affinity": 37,
       "genre_fusion_note": "...",
       "critical_acclaim": 28,
       "critical_note": "...",
-      "contemporaneity": 20,
+      "contemporaneity": 15,
       "contemporaneity_note": "...",
       "novelty": 15,
       "novelty_note": "...",
@@ -154,11 +154,11 @@ EOF
 ### Passo 5 — Apresentar a Resposta no Chat
 Responda ao usuário em português com Markdown rico, dando **destaque visual e editorial ao Álbum do Dia** e mantendo as **2 alternativas lado a lado**:
 
-1. **Seu Momento Musical (Últimos 7 Dias vs. Histórico):** resumo enxuto mantendo **apenas os estilos/gêneros** (sem listar nomes de bandas ou artistas).
+1. **Seu Momento Musical (Últimos 7 Dias Ativos vs. Histórico):** resumo enxuto mantendo **apenas os estilos/gêneros** (sem listar nomes de bandas ou artistas).
 2. **Álbum do Dia (em destaque):**
    - Capa centralizada (`<p align="center"><img src="cover_url" alt="Capa" /></p>`)
    - Título, artista, ano, nº de faixas, gêneros, nota total (`/100`) e link clicável do Spotify
-   - Tabela de breakdown da pontuação (`35 / 30 / 20 / 15`)
+   - Tabela de breakdown da pontuação (`40 / 30 / 15 / 15`)
    - **Sobre o álbum** (sonoridade, produção e contexto, mantendo texto enxuto para que o conjunto lateral respeite a altura do card principal no desktop)
    - **Sobre o artista** (quem é, origem, estilo e relevância; pode ter extensão diferente de Sobre o Álbum desde que os três cards laterais não ultrapassem o card principal)
    - **Outros Álbuns do Artista** (até 3 álbuns do mesmo artista no Spotify exibidos no card lateral abaixo de Sobre o Artista no HTML, sem restrições de elegibilidade da recomendação do dia — exibindo 1 ou 2 apenas se o artista não tiver 3 álbuns disponíveis)

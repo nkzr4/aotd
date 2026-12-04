@@ -115,7 +115,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                   <button
                     type="button"
                     className="morph-btn morph-btn-sm morph-btn-confirm"
-                    style={{ '--btn-w': '120px' } as React.CSSProperties}
+                    style={{ '--btn-w': '130px' } as React.CSSProperties}
                     data-label="Confirmar"
                     aria-label={`Confirmar remoção de ${item.mainAlbum.title}`}
                     title="Confirmar remoção"
@@ -130,7 +130,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                   <button
                     type="button"
                     className="morph-btn morph-btn-sm morph-btn-danger"
-                    style={{ '--btn-w': '112px' } as React.CSSProperties}
+                    style={{ '--btn-w': '122px' } as React.CSSProperties}
                     data-label="Remover"
                     aria-label={`Remover ${item.mainAlbum.title} do histórico`}
                     title="Remover"

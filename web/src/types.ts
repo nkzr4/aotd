@@ -1,11 +1,11 @@
 export type ProfileSource = 'spotify_oauth';
 
 export interface ScoreBreakdown {
-  genreFusionAffinity: number; // max 35
+  genreFusionAffinity: number; // max 40
   genreFusionNote: string;
   criticalAcclaim: number; // max 30
   criticalNote: string;
-  contemporaneity: number; // max 20
+  contemporaneity: number; // max 15
   contemporaneityNote: string;
   novelty: number; // max 15
   noveltyNote: string;
@@ -63,6 +63,7 @@ export interface ProfileSnapshot {
   top7dGenres: string[];
   topLongTermGenres: string[];
   frequentGenrePairs: [string, string][];
+  activeDaysCount?: number;
 }
 
 export interface DailyRecommendation {

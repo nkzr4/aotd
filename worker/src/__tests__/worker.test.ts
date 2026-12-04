@@ -12,8 +12,17 @@ import {
   resetDailyQuotaForTests,
   setCachedDailyRecommendation,
 } from '../index';
-import { isEligibleSpotifyAlbum, isStrongAlbumMatch } from '../spotify';
-import { SpotifyFinalist } from '../types';
+import {
+  buildGenreProfile,
+  isEligibleSpotifyAlbum,
+  isStrongAlbumMatch,
+  mergeRecentPlays,
+  resolveLocalDateIso,
+  scoreContemporaneity,
+  scoreGenreFusion,
+  selectLastNActiveDays,
+} from '../spotify';
+import { RecentPlayEntry, SpotifyFinalist } from '../types';
 
 function makeFinalist(
   albumId: string,
@@ -39,9 +48,9 @@ function makeFinalist(
     isNewArtist: true,
     isUnheard,
     prelimScores: {
-      genreFusionAffinity: 31,
+      genreFusionAffinity: 36,
       genreFusionNote: 'Fusão alinhada ao perfil.',
-      contemporaneity: releaseYear >= 2020 ? 20 : 12,
+      contemporaneity: releaseYear >= 2020 ? 15 : 9,
       contemporaneityNote: `Lançado em ${releaseYear}.`,
       novelty: 15,
       noveltyNote: 'Artista inédito.',
@@ -169,9 +178,9 @@ describe('worker eligibility, matching, Gemini validator, fallback, and router',
     const valid = validateAndAssembleGeminiResult(
       {
         main_album_id: 'alb1',
-        genre_fusion_affinity: 33,
+        genre_fusion_affinity: 38,
         critical_acclaim: 29,
-        contemporaneity: 20,
+        contemporaneity: 15,
         novelty: 15,
         critical_note: 'Aclamado em 2024.',
         critical_sources: 'Pitchfork 8.5/10 · Metacritic 83/100',
@@ -184,9 +193,9 @@ describe('worker eligibility, matching, Gemini validator, fallback, and router',
         alternatives: [
           {
             album_id: 'alb2',
-            genre_fusion_affinity: 31,
+            genre_fusion_affinity: 35,
             critical_acclaim: 26,
-            contemporaneity: 20,
+            contemporaneity: 15,
             novelty: 15,
             critical_sources: 'Metacritic 90',
             rationale: 'Razão 1',
@@ -194,9 +203,9 @@ describe('worker eligibility, matching, Gemini validator, fallback, and router',
           },
           {
             album_id: 'alb3',
-            genre_fusion_affinity: 29,
+            genre_fusion_affinity: 32,
             critical_acclaim: 27,
-            contemporaneity: 12,
+            contemporaneity: 9,
             novelty: 15,
             critical_sources: 'Pitchfork 9.3',
             rationale: 'Razão 2',
@@ -206,7 +215,12 @@ describe('worker eligibility, matching, Gemini validator, fallback, and router',
       },
       finalists,
       {
-        profileSnapshot: { top7dGenres: ['electronic'], topLongTermGenres: ['nu-jazz'], frequentGenrePairs: [] },
+        profileSnapshot: {
+          top7dGenres: ['electronic'],
+          topLongTermGenres: ['nu-jazz'],
+          frequentGenrePairs: [],
+          activeDaysCount: 7,
+        },
         profileSource: 'spotify_oauth',
         profileLabel: 'Spotify',
         otherAlbums: [{ albumId: 'other1', title: 'Space 1.8', releaseYear: 2021, spotifyUrl: 'https://open.spotify.com/album/other1' }],
@@ -216,6 +230,9 @@ describe('worker eligibility, matching, Gemini validator, fallback, and router',
     expect(valid).not.toBeNull();
     expect(valid?.mainAlbum.spotifyAlbumId).toBe('alb1');
     expect(valid?.mainAlbum.scores.total).toBe(97);
+    expect(valid?.mainAlbum.scores.genreFusionAffinity).toBe(38);
+    expect(valid?.mainAlbum.scores.contemporaneity).toBe(15);
+    expect(valid?.profileSnapshot.activeDaysCount).toBe(7);
     expect(valid?.mainAlbum.otherAlbums).toHaveLength(1);
     expect(valid?.alternatives[0].spotifyAlbumId).toBe('alb2');
     expect(valid?.alternatives[1].spotifyAlbumId).toBe('alb3');
@@ -517,5 +534,178 @@ describe('worker eligibility, matching, Gemini validator, fallback, and router',
     );
     expect(accepted?.mainAlbum.albumId).toBe('alb-unheard');
     expect(accepted?.alternatives).toHaveLength(2);
+  });
+
+  it('selects the last 7 active listening days across non-consecutive months', () => {
+    const months = ['2026-01-10', '2026-02-15', '2026-03-04', '2026-05-19', '2026-07-22', '2026-09-01', '2026-11-18'];
+    const playsSevenMonths: RecentPlayEntry[] = months.map((day, idx) => ({
+      playedAt: `${day}T14:00:00.000Z`,
+      trackId: `tr-${idx}`,
+      artists: [{ id: `art-${idx}`, name: `Artist ${idx}` }],
+    }));
+
+    const res7 = selectLastNActiveDays(playsSevenMonths, 7);
+    expect(res7.activeDays).toHaveLength(7);
+    expect(res7.selectedPlays).toHaveLength(7);
+    expect(res7.activeDays[0]).toBe('2026-11-18');
+    expect(res7.activeDays[6]).toBe('2026-01-10');
+
+    const extraOlderPlay: RecentPlayEntry = {
+      playedAt: '2025-12-20T10:00:00.000Z',
+      trackId: 'tr-old',
+      artists: [{ id: 'art-old', name: 'Old Artist' }],
+    };
+    const res8 = selectLastNActiveDays([extraOlderPlay, ...playsSevenMonths], 7);
+    expect(res8.activeDays).toHaveLength(7);
+    expect(res8.selectedPlays.some((p) => p.trackId === 'tr-old')).toBe(false);
+
+    const merged = mergeRecentPlays(playsSevenMonths.slice(0, 3), playsSevenMonths.slice(2), 14, 300);
+    expect(merged).toHaveLength(7);
+  });
+
+  it('grounds 7d dominant genres by play count and filters one-off stray plays', () => {
+    const plays7d: RecentPlayEntry[] = [];
+    // 10 plays of post-punk / shoegaze across 3 days and 2 artists
+    for (let i = 0; i < 6; i += 1) {
+      plays7d.push({
+        playedAt: `2026-11-0${(i % 3) + 1}T12:0${i}:00.000Z`,
+        trackId: `pp-${i}`,
+        artists: [{ id: 'a1', name: 'Band One' }],
+      });
+    }
+    for (let i = 0; i < 4; i += 1) {
+      plays7d.push({
+        playedAt: `2026-11-0${(i % 2) + 2}T15:0${i}:00.000Z`,
+        trackId: `sg-${i}`,
+        artists: [{ id: 'a2', name: 'Band Two' }],
+      });
+    }
+    // 1 isolated one-off play of sertanejo universitaria sent by a friend, never heard again
+    plays7d.push({
+      playedAt: '2026-11-03T18:00:00.000Z',
+      trackId: 'stray-1',
+      artists: [{ id: 'a-stray', name: 'Stray Friend Track' }],
+    });
+
+    const profile = buildGenreProfile({
+      plays7d,
+      activeDaysCount: 3,
+      artistGenresById: new Map([
+        ['a1', ['post-punk', 'darkwave']],
+        ['a2', ['post-punk', 'shoegaze']],
+        ['a-stray', ['sertanejo universitario']],
+      ]),
+      artistNamesById: new Map([
+        ['a1', 'Band One'],
+        ['a2', 'Band Two'],
+        ['a-stray', 'Stray Friend Track'],
+      ]),
+      mediumTermArtists: [{ id: 'a1', name: 'Band One', genres: ['post-punk'] }],
+      longTermArtists: [{ id: 'a2', name: 'Band Two', genres: ['shoegaze', 'dream pop'] }],
+      shortTermArtists: [],
+      sparse7dFallback: false,
+    });
+
+    expect(profile.dominant7dGenres[0]).toBe('post-punk');
+    expect(profile.filteredNoiseGenresCount).toBe(1);
+    expect(profile.weights7d['sertanejo universitario']).toBeUndefined();
+    expect(profile.dominant7dGenres).not.toContain('sertanejo universitario');
+    expect(profile.recentArtists.some((a) => a.name === 'Stray Friend Track')).toBe(false);
+    expect(
+      profile.frequentGenrePairs.some(
+        ([g1, g2]) => g1 === 'sertanejo universitario' || g2 === 'sertanejo universitario'
+      )
+    ).toBe(false);
+  });
+
+  it('applies 40/15 scoring caps and rewards albums matching dominant 7d genres', () => {
+    const weights7d = { 'post-punk': 1.0, darkwave: 0.55, shoegaze: 0.45 };
+    const weightsLong = { 'post-punk': 0.9, 'dream pop': 0.8 };
+    const pairs: [string, string][] = [['post-punk', 'darkwave']];
+    const dominant = ['post-punk', 'darkwave'];
+
+    const dominantMatch = scoreGenreFusion(
+      ['post-punk', 'darkwave'],
+      weights7d,
+      weightsLong,
+      pairs,
+      dominant
+    );
+    const nonDominantMatch = scoreGenreFusion(
+      ['shoegaze', 'dream pop'],
+      weights7d,
+      weightsLong,
+      pairs,
+      dominant
+    );
+
+    expect(dominantMatch.score).toBeGreaterThan(nonDominantMatch.score);
+    expect(dominantMatch.score).toBeLessThanOrEqual(40);
+    expect(scoreContemporaneity(2025, 2026).score).toBe(15);
+    expect(scoreContemporaneity(1993, 2026).score).toBe(9);
+  });
+
+  it('resolves local calendar day 00:00-23:59 and resets /api/history todayCached at midnight', async () => {
+    resetDailyQuotaForTests();
+    const tzOffsetBrt = 180; // UTC-3
+    const beforeMidnight = new Date('2026-12-05T02:59:00.000Z'); // 23:59 local on Dec 4
+    const atMidnight = new Date('2026-12-05T03:00:00.000Z'); // 00:00 local on Dec 5
+
+    expect(resolveLocalDateIso(beforeMidnight, tzOffsetBrt)).toBe('2026-12-04');
+    expect(resolveLocalDateIso(atMidnight, tzOffsetBrt)).toBe('2026-12-05');
+
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(beforeMidnight);
+      const kv = createMockKv();
+      const finalists = [
+        makeFinalist('alb1', 'Artist A', 'Album 1', 2024, 66),
+        makeFinalist('alb2', 'Artist B', 'Album 2', 2025, 63),
+        makeFinalist('alb3', 'Artist C', 'Classic 1995', 1995, 55),
+      ];
+      const dec4Rec = buildFallbackRecommendation(finalists, {
+        spotifyUserId: 'tz-user',
+        profileSnapshot: { top7dGenres: ['jazz'], topLongTermGenres: ['electronic'], frequentGenrePairs: [] },
+        profileSource: 'spotify_oauth',
+        profileLabel: 'Spotify (TZ)',
+        otherAlbums: [],
+        dateIso: '2026-12-04',
+      });
+      await kv.put('daily:tz-user:2026-12-04', JSON.stringify(dec4Rec));
+
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+        const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (urlStr.endsWith('/me')) {
+          return new Response(JSON.stringify({ id: 'tz-user', display_name: 'TZ' }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response('unexpected', { status: 500 });
+      });
+
+      const res2359 = await handleRequest(
+        new Request('https://example.com/api/history?tzOffset=180', {
+          method: 'GET',
+          headers: { Authorization: 'Bearer tok', Origin: 'https://nkzr4.github.io' },
+        }),
+        { AOTD_STORE: kv, ALLOWED_ORIGINS: 'https://nkzr4.github.io' }
+      );
+      const body2359 = (await res2359.json()) as { todayCached: { date: string } | null };
+      expect(body2359.todayCached?.date).toBe('2026-12-04');
+
+      vi.setSystemTime(atMidnight);
+      const res0000 = await handleRequest(
+        new Request('https://example.com/api/history?tzOffset=180', {
+          method: 'GET',
+          headers: { Authorization: 'Bearer tok', Origin: 'https://nkzr4.github.io' },
+        }),
+        { AOTD_STORE: kv, ALLOWED_ORIGINS: 'https://nkzr4.github.io' }
+      );
+      const body0000 = (await res0000.json()) as { todayCached: { date: string } | null };
+      expect(body0000.todayCached).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

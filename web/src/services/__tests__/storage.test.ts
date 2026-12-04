@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   deleteRecommendation,
+  getLocalDateIso,
   hasUsedDailyQuota,
   loadAnyCachedDailyRecommendation,
   loadCachedDailyRecommendation,
@@ -164,5 +165,20 @@ describe('storage daily cache, history deletion, and quota', () => {
     expect(recovered?.mainAlbum.title).toBe('Endlessness');
 
     expect(loadAnyCachedDailyRecommendation('2026-12-04')).toBeNull();
+  });
+
+  it('rolls over local calendar day at 00:00 after a 23:59 recommendation', () => {
+    const at2359 = new Date(2026, 11, 4, 23, 59, 59);
+    const at0000 = new Date(2026, 11, 5, 0, 0, 0);
+
+    const day1 = getLocalDateIso(at2359);
+    const day2 = getLocalDateIso(at0000);
+
+    expect(day1).toBe('2026-12-04');
+    expect(day2).toBe('2026-12-05');
+
+    markDailyQuotaUsed('user-1', day1);
+    expect(hasUsedDailyQuota('user-1', day1)).toBe(true);
+    expect(hasUsedDailyQuota('user-1', day2)).toBe(false);
   });
 });

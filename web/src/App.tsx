@@ -26,6 +26,7 @@ import {
 } from './services/spotifyOAuth';
 import {
   deleteRecommendation,
+  getLocalDateIso,
   hasUsedDailyQuota,
   loadAnyCachedDailyRecommendation,
   loadCachedDailyRecommendation,
@@ -43,7 +44,47 @@ const DAILY_LIMIT_MSG =
   'Esta conta já utilizou a sugestão de hoje. Volte amanhã para descobrir um novo Álbum do Dia!';
 
 export const App: React.FC = () => {
-  const todayIso = useMemo(() => new Date().toISOString().slice(0, 10), []);
+  const [todayIso, setTodayIso] = useState<string>(() => getLocalDateIso());
+
+  useEffect(() => {
+    let timerId: number | undefined;
+    const syncToday = () => {
+      const latest = getLocalDateIso();
+      setTodayIso((prev) => (prev === latest ? prev : latest));
+    };
+
+    const scheduleMidnightTick = () => {
+      const now = new Date();
+      const nextMidnight = new Date(
+        now.getFullYear(),
+        now.getMonth(),
+        now.getDate() + 1,
+        0,
+        0,
+        1
+      );
+      const msUntilMidnight = Math.max(1000, nextMidnight.getTime() - now.getTime());
+      timerId = window.setTimeout(() => {
+        syncToday();
+        scheduleMidnightTick();
+      }, msUntilMidnight);
+    };
+
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'visible') {
+        syncToday();
+      }
+    };
+
+    scheduleMidnightTick();
+    window.addEventListener('focus', syncToday);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+    return () => {
+      if (timerId !== undefined) window.clearTimeout(timerId);
+      window.removeEventListener('focus', syncToday);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+    };
+  }, []);
 
   const [spotifyToken, setSpotifyToken] = useState<string | null>(() => getStoredSpotifyToken());
   const [spotifyUserId, setSpotifyUserId] = useState<string | null>(() =>
@@ -224,7 +265,7 @@ export const App: React.FC = () => {
     }, 1200);
   };
 
-  const runGeneration = async (resolvedUserId: string) => {
+  const runGeneration = async (resolvedUserId: string, activeDateIso = getLocalDateIso()) => {
     const token = spotifyToken ?? getStoredSpotifyToken();
     if (!token) {
       setSpotifyToken(null);
@@ -254,7 +295,7 @@ export const App: React.FC = () => {
 
       const accountKey = rec.spotifyUserId ?? resolvedUserId;
       if (rec.spotifyUserId) setSpotifyUserId(rec.spotifyUserId);
-      markDailyQuotaUsed(accountKey, rec.date);
+      markDailyQuotaUsed(accountKey, rec.date || activeDateIso);
       saveCachedDailyRecommendation(accountKey, rec);
 
       const updated = saveRecommendation(rec);
@@ -285,7 +326,7 @@ export const App: React.FC = () => {
         triggerGateNotice(SERVICE_UNAVAILABLE_MSG, 'Serviço indisponível');
       } else {
         if (err instanceof ApiHttpError && err.status === 429) {
-          markDailyQuotaUsed(resolvedUserId, todayIso);
+          markDailyQuotaUsed(resolvedUserId, activeDateIso);
         }
         triggerGateNotice(
           err instanceof Error
@@ -300,21 +341,41 @@ export const App: React.FC = () => {
   };
 
   const handleGateReveal = async () => {
+    const currentTodayIso = getLocalDateIso();
+    if (currentTodayIso !== todayIso) {
+      setTodayIso(currentTodayIso);
+    }
+
+    const activeTodayHistoryItem =
+      history.find(
+        (item) =>
+          item.date === currentTodayIso &&
+          (!spotifyUserId || !item.spotifyUserId || item.spotifyUserId === spotifyUserId)
+      ) ?? null;
+
+    const activeTodayCachedItem =
+      activeTodayHistoryItem ??
+      (spotifyUserId
+        ? loadCachedDailyRecommendation(spotifyUserId, currentTodayIso)
+        : loadCachedDailyRecommendation('spotify-default', currentTodayIso) ??
+          loadAnyCachedDailyRecommendation(currentTodayIso));
+
     // 1. Reuse today's locally saved or cached recommendation without needing an active allowlist/API call
-    if (todayHistoryItem) {
-      const cacheKey = todayHistoryItem.spotifyUserId ?? spotifyUserId ?? 'spotify-default';
-      markDailyQuotaUsed(cacheKey, todayIso);
-      saveCachedDailyRecommendation(cacheKey, todayHistoryItem);
-      openRecommendationWithLoader(todayHistoryItem);
+    if (activeTodayHistoryItem) {
+      const cacheKey =
+        activeTodayHistoryItem.spotifyUserId ?? spotifyUserId ?? 'spotify-default';
+      markDailyQuotaUsed(cacheKey, currentTodayIso);
+      saveCachedDailyRecommendation(cacheKey, activeTodayHistoryItem);
+      openRecommendationWithLoader(activeTodayHistoryItem);
       return;
     }
 
-    if (todayCachedItem) {
-      const cacheKey = todayCachedItem.spotifyUserId ?? spotifyUserId ?? 'spotify-default';
-      markDailyQuotaUsed(cacheKey, todayIso);
-      const restored = saveRecommendation(todayCachedItem);
+    if (activeTodayCachedItem) {
+      const cacheKey = activeTodayCachedItem.spotifyUserId ?? spotifyUserId ?? 'spotify-default';
+      markDailyQuotaUsed(cacheKey, currentTodayIso);
+      const restored = saveRecommendation(activeTodayCachedItem);
       setHistory(restored);
-      openRecommendationWithLoader(todayCachedItem);
+      openRecommendationWithLoader(activeTodayCachedItem);
       return;
     }
 
@@ -342,7 +403,7 @@ export const App: React.FC = () => {
     }
     const quotaAccount = accountId ?? 'spotify-default';
 
-    if (hasUsedDailyQuota(quotaAccount, todayIso)) {
+    if (hasUsedDailyQuota(quotaAccount, currentTodayIso)) {
       triggerGateNotice(DAILY_LIMIT_MSG, 'Limite diário');
       return;
     }
@@ -353,7 +414,7 @@ export const App: React.FC = () => {
       return;
     }
 
-    void runGeneration(quotaAccount);
+    void runGeneration(quotaAccount, currentTodayIso);
   };
 
   const handleDeleteHistoryItem = (id: string) => {

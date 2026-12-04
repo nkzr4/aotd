@@ -219,7 +219,7 @@ def _render_profile_moment(profile_snapshot: dict[str, Any]) -> str:
         '  <div class="section-head moment-section-head reveal-block">',
         '    <div class="moment-title-group">',
         "      <h2>Seu Momento Musical</h2>",
-        '      <p class="moment-sub">Últimos 7 Dias vs. Histórico</p>',
+        '      <p class="moment-sub">Últimos 7 Dias Ativos vs. Histórico</p>',
         "    </div>",
     ]
     if shared_genres:
@@ -236,7 +236,7 @@ def _render_profile_moment(profile_snapshot: dict[str, Any]) -> str:
         parts.extend(
             [
                 '      <div class="moment-col">',
-                '        <div class="moment-label">Últimos 7 dias</div>',
+                '        <div class="moment-label">Últimos 7 dias ativos</div>',
                 f"        {_render_genre_chips(top_7d, shared=shared_genres)}",
                 "      </div>",
             ]
@@ -302,10 +302,15 @@ def _render_mini_ring(val: Any, max_val: int) -> str:
 
 
 def _render_score_breakdown_html(scores: dict[str, Any]) -> str:
+    is_legacy = _safe_number(scores.get("contemporaneity"), 0.0) > 15.0 and _safe_number(
+        scores.get("genre_fusion_affinity"), 0.0
+    ) <= 35.0
+    genre_max = 35 if is_legacy else 40
+    contemp_max = 20 if is_legacy else 15
     criteria = [
-        ("Afinidade de Gênero & Fusão", scores.get("genre_fusion_affinity", "—"), 35, scores.get("genre_fusion_note", "")),
+        ("Afinidade de Gênero & Fusão", scores.get("genre_fusion_affinity", "—"), genre_max, scores.get("genre_fusion_note", "")),
         ("Avaliação Crítica / Comunidade", scores.get("critical_acclaim", "—"), 30, scores.get("critical_note", "")),
-        ("Contemporaneidade", scores.get("contemporaneity", "—"), 20, scores.get("contemporaneity_note", "")),
+        ("Contemporaneidade", scores.get("contemporaneity", "—"), contemp_max, scores.get("contemporaneity_note", "")),
         ("Novidade & Descoberta", scores.get("novelty", "—"), 15, scores.get("novelty_note", "")),
     ]
     rows_html: list[str] = []
@@ -434,19 +439,12 @@ def _render_spotify_embed(album_id: str, title: str, *, is_main: bool = False) -
         f'allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture"{loading_attr} '
         f'title="Prévia no Spotify: {_esc(title)}"></iframe>'
     )
-    if is_main:
-        return "\n".join(
-            [
-                f'<div class="embed-slot" data-main-uri="spotify:album:{_esc(album_id)}">',
-                f'  <div id="main-embed-target">{iframe_tag}</div>',
-                '  <span class="embed-tint" aria-hidden="true"></span>',
-                "</div>",
-            ]
-        )
+    autoplay_attr = ' data-autoplay="true"' if is_main else ""
+    target_id = ' id="main-embed-target"' if is_main else ""
     return "\n".join(
         [
-            '<div class="embed-slot">',
-            f"  {iframe_tag}",
+            f'<div class="embed-slot" data-spotify-uri="spotify:album:{_esc(album_id)}"{autoplay_attr}>',
+            f'  <div class="spotify-embed-target"{target_id}>{iframe_tag}</div>',
             '  <span class="embed-tint" aria-hidden="true"></span>',
             "</div>",
         ]
@@ -1128,11 +1126,13 @@ html:not(.js-ready) #gate-loader {{ display: none; }}
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  gap: 0;
+  padding: 0;
   box-shadow: 0 8px 22px rgba(0, 0, 0, 0.35);
   cursor: pointer;
   text-decoration: none;
   white-space: nowrap;
-  transition: width 0.3s ease, border-radius 0.3s ease, background-color 0.3s ease, color 0.3s ease;
+  transition: width 0.3s ease, gap 0.3s ease, padding 0.3s ease, border-radius 0.3s ease, background-color 0.3s ease, color 0.3s ease;
   overflow: hidden;
   position: relative;
   flex-shrink: 0;
@@ -1140,45 +1140,48 @@ html:not(.js-ready) #gate-loader {{ display: none; }}
 .morph-btn .svgIcon {{
   width: 20px;
   height: 20px;
+  flex-shrink: 0;
   transition: width 0.3s ease, height 0.3s ease, transform 0.3s ease, opacity 0.3s ease;
 }}
 .morph-btn .svgIcon path {{
   fill: currentColor;
 }}
 .morph-btn::before {{
-  position: absolute;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -280%);
   content: attr(data-label);
   color: var(--btn-hover-ink);
-  transition: opacity 0.3s ease, transform 0.3s ease;
-  font-size: 13px;
-  line-height: 1;
+  max-width: 0;
+  overflow: hidden;
   opacity: 0;
+  transform: translateX(-8px);
+  transition: max-width 0.3s ease, opacity 0.25s ease, transform 0.3s ease;
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1;
   white-space: nowrap;
   pointer-events: none;
-  z-index: 2;
 }}
 .morph-btn:hover,
 .morph-btn:focus-visible {{
-  width: var(--btn-w, 148px);
+  width: var(--btn-w, 166px);
   border-radius: 50px;
+  gap: 8px;
+  padding: 0 18px;
   background-color: var(--btn-hover-bg);
   color: var(--btn-hover-ink);
   outline: none;
 }}
 .morph-btn:hover .svgIcon,
 .morph-btn:focus-visible .svgIcon {{
-  width: 56px;
-  height: 56px;
-  opacity: 0.92;
-  transform: translateY(48px);
+  width: 14px;
+  height: 14px;
+  opacity: 1;
+  transform: none;
 }}
 .morph-btn:hover::before,
 .morph-btn:focus-visible::before {{
+  max-width: 220px;
   opacity: 1;
-  transform: translate(-50%, -50%);
+  transform: translateX(0);
 }}
 .moment-section {{
   margin: 14px 0;
@@ -2278,47 +2281,99 @@ _CORE_JS = """
   }
 
   let spotifyIframeApi = window.__aotdSpotifyIFrameAPI || null;
-  let mainEmbedController = null;
-  let mainEmbedReady = false;
-  let mainEmbedInitStarted = false;
+  let allEmbedsInitStarted = false;
+  const spotifyPlayerEntries = [];
+
+  function notifySpotifyPlayerPlaying(activeEntry) {
+    activeEntry.isPlaying = true;
+    activeEntry.hasStarted = true;
+    spotifyPlayerEntries.forEach((other) => {
+      if (other === activeEntry || (!other.isPlaying && !other.hasStarted)) return;
+      const wasPlaying = other.isPlaying;
+      other.isPlaying = false;
+      try {
+        if (typeof other.controller.pause === "function") {
+          other.controller.pause();
+        } else if (wasPlaying && typeof other.controller.togglePlay === "function") {
+          other.controller.togglePlay();
+        }
+      } catch (_) {}
+    });
+  }
+
+  function hasOtherSpotifyPlaying(entry) {
+    return spotifyPlayerEntries.some((other) => other !== entry && other.isPlaying);
+  }
 
   function tryPlayMainEmbed() {
-    if (!mainEmbedController || !mainEmbedReady || !root.classList.contains("is-opened")) return;
+    const mainEntry = spotifyPlayerEntries.find((e) => e.autoPlay);
+    if (!mainEntry || !mainEntry.ready || !root.classList.contains("is-opened")) return;
+    if (hasOtherSpotifyPlaying(mainEntry)) return;
     try {
-      mainEmbedController.play();
+      mainEntry.controller.play();
+      notifySpotifyPlayerPlaying(mainEntry);
     } catch (_) {}
   }
 
-  function initMainEmbedAutoplay() {
-    if (mainEmbedInitStarted || !spotifyIframeApi) return;
-    const mainSlot = document.querySelector(".embed-slot[data-main-uri]");
-    const target = document.getElementById("main-embed-target");
-    if (!mainSlot || !target || !mainSlot.dataset.mainUri) return;
-    mainEmbedInitStarted = true;
-    try {
-      spotifyIframeApi.createController(
-        target,
-        {
-          uri: mainSlot.dataset.mainUri,
-          width: "100%",
-          height: "352",
-        },
-        (controller) => {
-          mainEmbedController = controller;
-          controller.addListener("ready", () => {
-            mainEmbedReady = true;
-            tryPlayMainEmbed();
-          });
-        }
-      );
-    } catch (_) {}
+  function initAllSpotifyEmbeds() {
+    if (allEmbedsInitStarted || !spotifyIframeApi) return;
+    const slots = Array.from(document.querySelectorAll(".embed-slot[data-spotify-uri]"));
+    if (slots.length === 0) return;
+    allEmbedsInitStarted = true;
+
+    slots.forEach((slot) => {
+      const target = slot.querySelector(".spotify-embed-target");
+      const uri = slot.dataset.spotifyUri;
+      const autoPlay = slot.dataset.autoplay === "true";
+      if (!target || !uri) return;
+      try {
+        spotifyIframeApi.createController(
+          target,
+          {
+            uri,
+            width: "100%",
+            height: "352",
+          },
+          (controller) => {
+            const entry = {
+              controller,
+              autoPlay,
+              ready: false,
+              isPlaying: false,
+              hasStarted: false,
+            };
+            spotifyPlayerEntries.push(entry);
+
+            controller.addListener("playback_started", () => {
+              notifySpotifyPlayerPlaying(entry);
+            });
+
+            controller.addListener("playback_update", (event) => {
+              const isPaused = event && event.data && event.data.isPaused;
+              if (isPaused === false) {
+                notifySpotifyPlayerPlaying(entry);
+              } else if (isPaused === true) {
+                entry.isPlaying = false;
+              }
+            });
+
+            controller.addListener("ready", () => {
+              entry.ready = true;
+              if (autoPlay) {
+                tryPlayMainEmbed();
+              }
+            });
+          }
+        );
+      } catch (_) {}
+    });
   }
 
   window.onSpotifyIframeApiReady = (IFrameAPI) => {
     spotifyIframeApi = IFrameAPI;
     window.__aotdSpotifyIFrameAPI = IFrameAPI;
     if (root.classList.contains("is-opened")) {
-      initMainEmbedAutoplay();
+      initAllSpotifyEmbeds();
     }
   };
 
@@ -2332,7 +2387,7 @@ _CORE_JS = """
       window.scrollTo(0, 0);
       syncLayoutNow();
       requestAnimationFrame(syncLayoutNow);
-      initMainEmbedAutoplay();
+      initAllSpotifyEmbeds();
       tryPlayMainEmbed();
       if (reducedMotion) {
         startScrollReveal();
@@ -2631,7 +2686,7 @@ def render_html(date_str: str, payload: dict[str, Any]) -> str:
         f'    <span class="date-badge">{_esc(date_str)}</span>',
         "  </div>",
         '  <div class="header-actions">',
-        f'    <button type="button" id="copy-summary" class="morph-btn" style="--btn-w: 152px" data-label="Copiar resumo" aria-label="Copiar resumo" title="Copiar resumo">{_COPY_ICON_SVG}</button>',
+        f'    <button type="button" id="copy-summary" class="morph-btn" style="--btn-w: 166px" data-label="Copiar resumo" aria-label="Copiar resumo" title="Copiar resumo">{_COPY_ICON_SVG}</button>',
         "  </div>",
         "</header>",
         showcase_html,
