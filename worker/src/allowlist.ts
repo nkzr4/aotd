@@ -8,6 +8,7 @@ import {
 } from './types';
 
 export const ALLOWLIST_KV_KEY = 'allowlist:state';
+export const ALLOWLIST_DAEMON_KV_KEY = 'allowlist:daemon';
 export const MAX_QUEUE_SIZE = 20;
 export const CYCLE_DURATION_MS = 5 * 60 * 1000;
 export const REMOVE_OFFSET_MS = 4 * 60 * 1000;
@@ -51,19 +52,35 @@ export function resetAllowlistStateForTests(): void {
   waitlistIpHits.clear();
 }
 
+interface StoredQueueState {
+  queue?: AllowlistEntry[];
+  recent?: AllowlistEntry[];
+  daemon?: DaemonHeartbeat;
+}
+
 export async function loadAllowlistState(env: Env): Promise<AllowlistState> {
   if (env.AOTD_STORE) {
     try {
-      const stored = await env.AOTD_STORE.get<AllowlistState>(ALLOWLIST_KV_KEY, 'json');
-      if (stored && Array.isArray(stored.queue) && Array.isArray(stored.recent) && stored.daemon) {
-        const normalized: AllowlistState = {
-          queue: stored.queue,
-          recent: stored.recent,
-          daemon: stored.daemon,
-        };
-        memoryState = cloneState(normalized);
-        return normalized;
-      }
+      const [storedQueue, storedDaemon] = await Promise.all([
+        env.AOTD_STORE.get<StoredQueueState>(ALLOWLIST_KV_KEY, 'json'),
+        env.AOTD_STORE.get<DaemonHeartbeat>(ALLOWLIST_DAEMON_KV_KEY, 'json'),
+      ]);
+      const fallback = memoryState ?? defaultAllowlistState();
+      const queue = Array.isArray(storedQueue?.queue) ? storedQueue.queue : fallback.queue;
+      const recent = Array.isArray(storedQueue?.recent) ? storedQueue.recent : fallback.recent;
+      const daemon =
+        storedDaemon && typeof storedDaemon.online === 'boolean'
+          ? storedDaemon
+          : storedQueue?.daemon && typeof storedQueue.daemon.online === 'boolean'
+            ? storedQueue.daemon
+            : fallback.daemon;
+      const normalized: AllowlistState = {
+        queue,
+        recent,
+        daemon,
+      };
+      memoryState = cloneState(normalized);
+      return normalized;
     } catch {
       // fallback to memoryState
     }
@@ -74,14 +91,34 @@ export async function loadAllowlistState(env: Env): Promise<AllowlistState> {
 export async function saveAllowlistState(
   env: Env,
   state: AllowlistState,
-  options?: { persistKv?: boolean; nowMs?: number }
+  options?: { persistQueueKv?: boolean; persistDaemonKv?: boolean; nowMs?: number }
 ): Promise<void> {
   memoryState = cloneState(state);
-  const persistKv = options?.persistKv ?? true;
-  if (persistKv && env.AOTD_STORE) {
+  if (!env.AOTD_STORE) return;
+
+  const persistQueueKv = options?.persistQueueKv ?? false;
+  const persistDaemonKv = options?.persistDaemonKv ?? false;
+  const ops: Array<Promise<void>> = [];
+
+  if (persistQueueKv) {
+    ops.push(
+      env.AOTD_STORE.put(
+        ALLOWLIST_KV_KEY,
+        JSON.stringify({ queue: state.queue, recent: state.recent })
+      )
+    );
+  }
+  if (persistDaemonKv) {
+    ops.push(
+      env.AOTD_STORE.put(ALLOWLIST_DAEMON_KV_KEY, JSON.stringify(state.daemon)).then(() => {
+        lastKvHeartbeatWriteMs = options?.nowMs ?? Date.now();
+      })
+    );
+  }
+
+  if (ops.length > 0) {
     try {
-      await env.AOTD_STORE.put(ALLOWLIST_KV_KEY, JSON.stringify(state));
-      lastKvHeartbeatWriteMs = options?.nowMs ?? Date.now();
+      await Promise.all(ops);
     } catch {
       // ignore KV write error
     }
@@ -202,6 +239,7 @@ export function computeTicketView(
     startedAt: entry.startedAt,
     removeAt: entry.removeAt,
     addAt: entry.addAt,
+    addedAt: entry.addedAt,
     readyAt: entry.readyAt,
     estimatedReadyAt,
     serverNow: new Date(nowMs).toISOString(),
@@ -266,6 +304,7 @@ function jsonResp(
     status,
     headers: {
       'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store, no-cache, must-revalidate',
       ...corsHeaders,
     },
   });
@@ -387,7 +426,8 @@ export async function handleAllowlistRoute(
         nowMs - lastKvHeartbeatWriteMs >= KV_HEARTBEAT_WRITE_INTERVAL_MS;
 
       await saveAllowlistState(env, state, {
-        persistKv: stateTransitioned || writeIntervalElapsed,
+        persistQueueKv: markedEmailChanged,
+        persistDaemonKv: stateTransitioned || writeIntervalElapsed,
         nowMs,
       });
 
@@ -423,7 +463,11 @@ export async function handleAllowlistRoute(
 
       if (head.status !== 'queued') {
         head.notifyByEmail = true;
-        await saveAllowlistState(env, state, { persistKv: true, nowMs });
+        await saveAllowlistState(env, state, {
+          persistQueueKv: true,
+          persistDaemonKv: false,
+          nowMs,
+        });
         return jsonResp({ entry: head }, 200, cors);
       }
 
@@ -439,7 +483,9 @@ export async function handleAllowlistRoute(
           ? body.allowlistCount
           : state.daemon.allowlistCount ?? 5;
 
-      if (typeof body.allowlistCount === 'number' && Number.isFinite(body.allowlistCount)) {
+      const countProvided =
+        typeof body.allowlistCount === 'number' && Number.isFinite(body.allowlistCount);
+      if (countProvided) {
         state.daemon.allowlistCount = body.allowlistCount;
       }
 
@@ -465,7 +511,11 @@ export async function handleAllowlistRoute(
         head.readyAt = new Date(cycleStartMs + CYCLE_DURATION_MS).toISOString();
       }
 
-      await saveAllowlistState(env, state, { persistKv: true, nowMs });
+      await saveAllowlistState(env, state, {
+        persistQueueKv: true,
+        persistDaemonKv: countProvided,
+        nowMs,
+      });
       return jsonResp({ entry: head }, 200, cors);
     }
 
@@ -477,6 +527,7 @@ export async function handleAllowlistRoute(
         allowlistCount?: number;
         removeAt?: string;
         addAt?: string;
+        addedAt?: string;
         readyAt?: string;
         errorMessage?: string;
         emailSent?: boolean;
@@ -502,11 +553,14 @@ export async function handleAllowlistRoute(
       if (typeof body.fastTrack === 'boolean') entry.fastTrack = body.fastTrack;
       if (typeof body.removeAt === 'string') entry.removeAt = body.removeAt;
       if (typeof body.addAt === 'string') entry.addAt = body.addAt;
+      if (typeof body.addedAt === 'string') entry.addedAt = body.addedAt;
       if (typeof body.readyAt === 'string') entry.readyAt = body.readyAt;
       if (typeof body.errorMessage === 'string') entry.errorMessage = body.errorMessage;
       if (typeof body.emailSent === 'boolean') entry.emailSent = body.emailSent;
 
-      if (typeof body.allowlistCount === 'number' && Number.isFinite(body.allowlistCount)) {
+      const countProvided =
+        typeof body.allowlistCount === 'number' && Number.isFinite(body.allowlistCount);
+      if (countProvided) {
         state.daemon.allowlistCount = body.allowlistCount;
       }
 
@@ -519,7 +573,11 @@ export async function handleAllowlistRoute(
         );
       }
 
-      await saveAllowlistState(env, state, { persistKv: true, nowMs });
+      await saveAllowlistState(env, state, {
+        persistQueueKv: true,
+        persistDaemonKv: countProvided,
+        nowMs,
+      });
       return jsonResp({ ok: true, entry }, 200, cors);
     }
 
@@ -636,7 +694,11 @@ export async function handleAllowlistRoute(
 
     state.queue.push(entry);
     recordWaitlistIpHit(clientIp, nowMs);
-    await saveAllowlistState(env, state, { persistKv: true, nowMs });
+    await saveAllowlistState(env, state, {
+      persistQueueKv: true,
+      persistDaemonKv: false,
+      nowMs,
+    });
 
     return jsonResp(
       {

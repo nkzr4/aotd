@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { DailyRecommendation } from '../types';
 import { RecommendationDetail } from './RecommendationDetail';
 
@@ -31,6 +31,27 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
 }) => {
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const selected = selectedId ? history.find((item) => item.id === selectedId) ?? null : null;
+
+  useEffect(() => {
+    if (!confirmDeleteId) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Element | null;
+      if (!target?.closest('[data-history-confirm-row="true"]')) {
+        setConfirmDeleteId(null);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setConfirmDeleteId(null);
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [confirmDeleteId]);
 
   if (selected) {
     return (
@@ -80,12 +101,23 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
           {history.map((item) => {
             const score = item.mainAlbum.scores.total;
             const tier = score >= 90 ? 'high' : score >= 80 ? 'mid' : 'base';
+            const isConfirming = confirmDeleteId === item.id;
             return (
-              <div key={item.id} className="history-row">
+              <div
+                key={item.id}
+                className={`history-row ${isConfirming ? 'is-confirming-delete' : ''}`}
+                data-history-confirm-row={isConfirming ? 'true' : undefined}
+              >
                 <button
                   type="button"
                   className="history-open-btn"
-                  onClick={() => onSelectId(item.id)}
+                  onClick={() => {
+                    if (isConfirming) {
+                      setConfirmDeleteId(null);
+                      return;
+                    }
+                    onSelectId(item.id);
+                  }}
                 >
                   <div className="history-thumb">
                     {item.mainAlbum.coverUrl && (
@@ -111,34 +143,42 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                   <span className={`score-pill tier-${tier}`}>{score}/100</span>
                 </button>
 
-                {confirmDeleteId === item.id ? (
+                <div className="history-delete-actions">
                   <button
                     type="button"
-                    className="morph-btn morph-btn-sm morph-btn-confirm"
-                    style={{ '--btn-w': '130px' } as React.CSSProperties}
-                    data-label="Confirmar"
-                    aria-label={`Confirmar remoção de ${item.mainAlbum.title}`}
-                    title="Confirmar remoção"
+                    className={`morph-btn morph-btn-sm history-delete-btn ${
+                      isConfirming ? 'morph-btn-confirm is-expanded' : 'morph-btn-danger'
+                    }`}
+                    style={{ '--btn-w': isConfirming ? '130px' : '122px' } as React.CSSProperties}
+                    data-label={isConfirming ? 'Confirmar' : 'Remover'}
+                    aria-label={
+                      isConfirming
+                        ? `Confirmar remoção de ${item.mainAlbum.title}`
+                        : `Remover ${item.mainAlbum.title} do histórico`
+                    }
+                    title={isConfirming ? 'Confirmar remoção' : 'Remover'}
                     onClick={() => {
-                      onDelete(item.id);
-                      setConfirmDeleteId(null);
+                      if (isConfirming) {
+                        onDelete(item.id);
+                        setConfirmDeleteId(null);
+                      } else {
+                        setConfirmDeleteId(item.id);
+                      }
                     }}
                   >
                     {TRASH_ICON}
                   </button>
-                ) : (
-                  <button
-                    type="button"
-                    className="morph-btn morph-btn-sm morph-btn-danger"
-                    style={{ '--btn-w': '122px' } as React.CSSProperties}
-                    data-label="Remover"
-                    aria-label={`Remover ${item.mainAlbum.title} do histórico`}
-                    title="Remover"
-                    onClick={() => setConfirmDeleteId(item.id)}
-                  >
-                    {TRASH_ICON}
-                  </button>
-                )}
+                  {isConfirming && (
+                    <button
+                      type="button"
+                      className="history-cancel-btn"
+                      aria-label="Cancelar remoção"
+                      onClick={() => setConfirmDeleteId(null)}
+                    >
+                      Cancelar
+                    </button>
+                  )}
+                </div>
               </div>
             );
           })}

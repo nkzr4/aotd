@@ -18,6 +18,7 @@ export interface AllowlistEntry {
   startedAt?: string;
   removeAt?: string;
   addAt?: string;
+  addedAt?: string;
   readyAt?: string;
   completedAt?: string;
   errorMessage?: string;
@@ -48,6 +49,7 @@ export interface ProgressPayload {
   allowlistCount?: number;
   removeAt?: string;
   addAt?: string;
+  addedAt?: string;
   readyAt?: string;
   errorMessage?: string;
   emailSent?: boolean;

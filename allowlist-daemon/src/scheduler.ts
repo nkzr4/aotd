@@ -146,9 +146,18 @@ export class AllowlistScheduler {
         });
 
         await this.dashboard.addUser(entry.name, entry.email);
+        const addedAtIso = new Date(this.now()).toISOString();
+        const nextCount = Math.min(5, users.length + 1);
+        await this.workerClient.progress({
+          id: entry.id,
+          status: 'adding_user',
+          fastTrack: true,
+          allowlistCount: nextCount,
+          addedAt: addedAtIso,
+          readyAt: new Date(readyMs).toISOString(),
+        });
         await this.sleepUntil(readyMs);
 
-        const nextCount = Math.min(5, users.length + 1);
         this.lastKnownAllowlistCount = nextCount;
         let emailSent = false;
         if (entry.notifyByEmail) {
@@ -207,6 +216,14 @@ export class AllowlistScheduler {
       });
 
       await this.dashboard.addUser(entry.name, entry.email);
+      await this.workerClient.progress({
+        id: entry.id,
+        status: 'adding_user',
+        fastTrack: false,
+        allowlistCount: 5,
+        addedAt: new Date(this.now()).toISOString(),
+        readyAt: new Date(readyMs).toISOString(),
+      });
 
       await this.sleepUntil(readyMs);
 

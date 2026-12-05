@@ -226,7 +226,11 @@ export async function fetchAllowlistServiceStatus(): Promise<AllowlistServiceSta
   if (!API_BASE) {
     throw new Error('VITE_API_BASE_URL não configurado.');
   }
-  const res = await fetchWithTimeout(`${API_BASE}/api/allowlist/status`, { method: 'GET' }, 6_000);
+  const res = await fetchWithTimeout(
+    `${API_BASE}/api/allowlist/status?_t=${Date.now()}`,
+    { method: 'GET', cache: 'no-store' },
+    6_000
+  );
   const body = await safeReadJson<AllowlistServiceStatus & { error?: string; code?: string }>(res);
   if (!res.ok) {
     throw new ApiHttpError(
@@ -279,8 +283,8 @@ export async function fetchAllowlistTicket(ticketId: string): Promise<AllowlistT
     throw new Error('VITE_API_BASE_URL não configurado.');
   }
   const res = await fetchWithTimeout(
-    `${API_BASE}/api/allowlist/ticket/${encodeURIComponent(ticketId)}`,
-    { method: 'GET' },
+    `${API_BASE}/api/allowlist/ticket/${encodeURIComponent(ticketId)}?_t=${Date.now()}`,
+    { method: 'GET', cache: 'no-store' },
     6_000
   );
   const body = await safeReadJson<{

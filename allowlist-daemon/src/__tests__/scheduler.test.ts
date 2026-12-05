@@ -191,8 +191,15 @@ describe('AllowlistScheduler', () => {
       { atOffsetMs: REMOVE_OFFSET_MS, label: 'removeFirstEligibleUser' },
       { atOffsetMs: ADD_OFFSET_MS, label: 'progress:adding_user' },
       { atOffsetMs: ADD_OFFSET_MS, label: 'addUser' },
+      { atOffsetMs: ADD_OFFSET_MS, label: 'progress:adding_user' },
       { atOffsetMs: CYCLE_DURATION_MS, label: 'progress:ready' },
     ]);
+
+    const addedProgress = mocks.progressCalls.find((p) => p.addedAt !== undefined);
+    expect(addedProgress).toMatchObject({
+      status: 'adding_user',
+      addedAt: '2026-12-05T12:04:40.000Z',
+    });
 
     expect(mocks.mailer.sendUserReadyEmail).not.toHaveBeenCalled();
     expect(mocks.progressCalls.at(-1)).toMatchObject({
@@ -235,8 +242,14 @@ describe('AllowlistScheduler', () => {
     expect(mocks.mailer.sendUserReadyEmail).toHaveBeenCalledTimes(1);
     expect(clock.events).toEqual([
       { atOffsetMs: 0, label: 'progress:adding_user' },
+      { atOffsetMs: 0, label: 'progress:adding_user' },
       { atOffsetMs: FAST_TRACK_WAIT_MS, label: 'progress:ready' },
     ]);
+    expect(mocks.progressCalls.find((p) => p.addedAt !== undefined)).toMatchObject({
+      status: 'adding_user',
+      addedAt: '2026-12-05T12:00:00.000Z',
+      allowlistCount: 4,
+    });
     expect(mocks.progressCalls.at(-1)).toMatchObject({
       status: 'ready',
       fastTrack: true,

@@ -1054,6 +1054,70 @@ input {
   --btn-hover-ink: #ffffff;
 }
 
+.morph-btn.morph-btn-sm.history-delete-btn.is-expanded,
+.history-modal .morph-btn.morph-btn-sm.history-delete-btn.is-expanded {
+  width: var(--btn-w, 130px);
+  border-radius: 50px;
+  gap: 6px;
+  padding: 0 14px;
+  background-color: var(--btn-rest-bg);
+  color: var(--btn-rest-ink);
+}
+
+.morph-btn.morph-btn-sm.history-delete-btn.is-expanded .svgIcon {
+  width: 13px;
+  height: 13px;
+  opacity: 1;
+  transform: none;
+}
+
+.morph-btn.morph-btn-sm.history-delete-btn.is-expanded::before {
+  color: var(--btn-rest-ink);
+  max-width: 220px;
+  opacity: 1;
+  transform: translateX(0);
+}
+
+.morph-btn.morph-btn-sm.history-delete-btn.is-expanded:hover:not(:disabled),
+.morph-btn.morph-btn-sm.history-delete-btn.is-expanded:focus-visible:not(:disabled) {
+  background-color: var(--btn-hover-bg);
+  color: var(--btn-hover-ink);
+}
+
+.morph-btn.morph-btn-sm.history-delete-btn.is-expanded:hover:not(:disabled)::before,
+.morph-btn.morph-btn-sm.history-delete-btn.is-expanded:focus-visible:not(:disabled)::before {
+  color: var(--btn-hover-ink);
+}
+
+.history-delete-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.history-cancel-btn {
+  height: 36px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid var(--divider);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 0.16s ease, color 0.16s ease, border-color 0.16s ease;
+}
+
+.history-cancel-btn:hover,
+.history-cancel-btn:focus-visible {
+  background: rgba(255, 255, 255, 0.14);
+  color: var(--text);
+  border-color: var(--accent);
+  outline: none;
+}
+
 /* Moment Section */
 .moment-section {
   margin: 14px 0;
@@ -2671,6 +2735,97 @@ input {
   }
   .tracker {
     pointer-events: none;
+  }
+
+  /* Static round buttons on mobile (no hover/focus morph or bounce), except history delete */
+  .morph-btn:not(.history-delete-btn),
+  .morph-btn:not(.history-delete-btn) .svgIcon,
+  .morph-btn:not(.history-delete-btn)::before,
+  .floating-toast-close,
+  .lightbox-close {
+    transition: none !important;
+    animation: none !important;
+    transform: none !important;
+  }
+
+  .morph-btn:not(.history-delete-btn):hover:not(:disabled),
+  .morph-btn:not(.history-delete-btn):focus-visible:not(:disabled) {
+    width: 58px;
+    border-radius: 50%;
+    gap: 0;
+    padding: 0;
+    background-color: var(--btn-rest-bg);
+    color: var(--btn-rest-ink);
+  }
+
+  .morph-btn.morph-btn-sm:not(.history-delete-btn):hover:not(:disabled),
+  .morph-btn.morph-btn-sm:not(.history-delete-btn):focus-visible:not(:disabled) {
+    width: 46px;
+    gap: 0;
+    padding: 0;
+  }
+
+  .morph-btn:not(.history-delete-btn):hover:not(:disabled) .svgIcon,
+  .morph-btn:not(.history-delete-btn):focus-visible:not(:disabled) .svgIcon {
+    width: 18px;
+    height: 18px;
+  }
+
+  .morph-btn:not(.history-delete-btn):hover:not(:disabled)::before,
+  .morph-btn:not(.history-delete-btn):focus-visible:not(:disabled)::before {
+    max-width: 0;
+    opacity: 0;
+    transform: translateX(-8px);
+  }
+
+  .floating-toast-close:hover {
+    background: rgba(255, 255, 255, 0.06);
+    color: var(--muted);
+    transform: none !important;
+  }
+
+  /* History delete button only expands on tap (.is-expanded), never hover */
+  .morph-btn.history-delete-btn:not(.is-expanded):hover:not(:disabled),
+  .morph-btn.history-delete-btn:not(.is-expanded):focus-visible:not(:disabled) {
+    width: 46px;
+    border-radius: 50%;
+    gap: 0;
+    padding: 0;
+    background-color: var(--btn-rest-bg);
+    color: var(--btn-rest-ink);
+  }
+
+  .history-modal .morph-btn.history-delete-btn:not(.is-expanded):hover:not(:disabled),
+  .history-modal .morph-btn.history-delete-btn:not(.is-expanded):focus-visible:not(:disabled) {
+    width: 40px;
+    height: 40px;
+  }
+
+  .morph-btn.history-delete-btn:not(.is-expanded):hover:not(:disabled) .svgIcon,
+  .morph-btn.history-delete-btn:not(.is-expanded):focus-visible:not(:disabled) .svgIcon {
+    width: 15px;
+    height: 15px;
+  }
+
+  .morph-btn.history-delete-btn:not(.is-expanded):hover:not(:disabled)::before,
+  .morph-btn.history-delete-btn:not(.is-expanded):focus-visible:not(:disabled)::before {
+    max-width: 0;
+    opacity: 0;
+  }
+
+  /* Hide registered day texts on mobile while awaiting delete confirmation */
+  .history-row.is-confirming-delete {
+    flex-wrap: nowrap !important;
+    justify-content: space-between;
+  }
+
+  .history-row.is-confirming-delete .history-open-btn {
+    flex: 0 1 auto;
+  }
+
+  .history-row.is-confirming-delete .history-info,
+  .history-row.is-confirming-delete .score-pill {
+    display: none;
   }
 }
 

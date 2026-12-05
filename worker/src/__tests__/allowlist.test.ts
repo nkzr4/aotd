@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  ALLOWLIST_DAEMON_KV_KEY,
+  ALLOWLIST_KV_KEY,
   CYCLE_DURATION_MS,
   DAEMON_OFFLINE_THRESHOLD_MS,
   FAST_TRACK_MS,
@@ -13,6 +15,7 @@ import { Env } from '../types';
 
 function createTrackedKv() {
   const store = new Map<string, string>();
+  const putKeys: string[] = [];
   let putCount = 0;
   let getCount = 0;
   const kv = {
@@ -24,6 +27,7 @@ function createTrackedKv() {
     },
     put: async (key: string, value: string) => {
       putCount += 1;
+      putKeys.push(key);
       store.set(key, String(value));
     },
     delete: async (key: string) => {
@@ -36,10 +40,12 @@ function createTrackedKv() {
   return {
     kv,
     getPutCount: () => putCount,
+    getPutKeys: () => [...putKeys],
     getGetCount: () => getCount,
     resetCounts: () => {
       putCount = 0;
       getCount = 0;
+      putKeys.length = 0;
     },
   };
 }
@@ -569,5 +575,69 @@ describe('allowlist waitlist worker routes', () => {
     );
     const claimed = ((await claimRes.json()) as { entry: any }).entry;
     expect(Date.parse(claimed.readyAt)).toBe(initialEtaMs);
+  });
+
+  it('splits daemon heartbeat KV key from queue state, sets Cache-Control no-store, and exposes addedAt', async () => {
+    const tracker = createTrackedKv();
+    const env = makeEnv(tracker.kv);
+
+    await handleRequest(
+      makeReq('/api/allowlist/daemon/heartbeat', {
+        method: 'POST',
+        token: 'secret-admin-token',
+        body: { online: true, allowlistCount: 5 },
+      }),
+      env
+    );
+    expect(tracker.getPutKeys()).toEqual([ALLOWLIST_DAEMON_KV_KEY]);
+    tracker.resetCounts();
+
+    const createRes = await handleRequest(
+      makeReq('/api/allowlist/request', {
+        method: 'POST',
+        ip: '5.5.5.1',
+        body: { name: 'Split Key User', email: 'split@example.com' },
+      }),
+      env
+    );
+    expect(createRes.headers.get('Cache-Control')).toContain('no-store');
+    expect(tracker.getPutKeys()).toEqual([ALLOWLIST_KV_KEY]);
+    const createdTicket = ((await createRes.json()) as { ticket: any }).ticket;
+    tracker.resetCounts();
+
+    // Steady-state heartbeat after 3min only writes ALLOWLIST_DAEMON_KV_KEY, never overwrites queue key
+    vi.advanceTimersByTime(KV_HEARTBEAT_WRITE_INTERVAL_MS + 1000);
+    await handleRequest(
+      makeReq('/api/allowlist/daemon/heartbeat', {
+        method: 'POST',
+        token: 'secret-admin-token',
+        body: { online: true, allowlistCount: 5 },
+      }),
+      env
+    );
+    expect(tracker.getPutKeys()).toEqual([ALLOWLIST_DAEMON_KV_KEY]);
+
+    // Progress with addedAt is exposed on GET /api/allowlist/ticket/:id with Cache-Control: no-store
+    const addedAtIso = '2026-12-05T12:04:42.000Z';
+    await handleRequest(
+      makeReq('/api/allowlist/daemon/progress', {
+        method: 'POST',
+        token: 'secret-admin-token',
+        body: {
+          id: createdTicket.id,
+          status: 'adding_user',
+          addedAt: addedAtIso,
+        },
+      }),
+      env
+    );
+    const pollRes = await handleRequest(
+      makeReq(`/api/allowlist/ticket/${createdTicket.id}`, { ip: '5.5.5.1' }),
+      env
+    );
+    expect(pollRes.headers.get('Cache-Control')).toContain('no-store');
+    const pollBody = (await pollRes.json()) as { ticket: any };
+    expect(pollBody.ticket.addedAt).toBe(addedAtIso);
+    expect(pollBody.ticket.status).toBe('adding_user');
   });
 });

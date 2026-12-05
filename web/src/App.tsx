@@ -112,6 +112,7 @@ export const App: React.FC = () => {
   const recommendAbortRef = useRef<AbortController | null>(null);
   const isGeneratingRef = useRef(false);
   const loaderTimeoutRef = useRef<number | null>(null);
+  const isReloadingCleanRef = useRef(false);
 
   useEffect(() => {
     const onPageShow = (event: PageTransitionEvent) => {
@@ -169,6 +170,7 @@ export const App: React.FC = () => {
   };
 
   const handleCompleteAllowlistAndReload = () => {
+    isReloadingCleanRef.current = true;
     resetAllLocalAppState();
     clearSpotifyToken();
     window.history.replaceState({}, document.title, getRedirectUri());
@@ -273,9 +275,10 @@ export const App: React.FC = () => {
 
     let mounted = true;
     const poll = () => {
+      if (isReloadingCleanRef.current) return;
       void fetchAllowlistTicket(allowlistTicket.id)
         .then((latest) => {
-          if (!mounted) return;
+          if (!mounted || isReloadingCleanRef.current) return;
           saveAllowlistTicket(latest);
           setAllowlistTicket(latest);
           if (latest.status === 'ready') {
@@ -292,13 +295,34 @@ export const App: React.FC = () => {
     };
 
     poll();
-    const intervalMs = allowlistTicket.daemonOnline ? 5_000 : 15_000;
+    const isNearCompletion =
+      allowlistTicket.daemonOnline &&
+      (allowlistTicket.status === 'adding_user' || Boolean(allowlistTicket.addedAt));
+    const intervalMs = !allowlistTicket.daemonOnline
+      ? 15_000
+      : isNearCompletion
+        ? 2_000
+        : 5_000;
     const timerId = window.setInterval(poll, intervalMs);
+    const onWake = () => {
+      if (document.visibilityState === 'visible') {
+        poll();
+      }
+    };
+    window.addEventListener('focus', onWake);
+    document.addEventListener('visibilitychange', onWake);
     return () => {
       mounted = false;
       window.clearInterval(timerId);
+      window.removeEventListener('focus', onWake);
+      document.removeEventListener('visibilitychange', onWake);
     };
-  }, [allowlistTicket?.id, allowlistTicket?.status, allowlistTicket?.daemonOnline]);
+  }, [
+    allowlistTicket?.id,
+    allowlistTicket?.status,
+    allowlistTicket?.daemonOnline,
+    allowlistTicket?.addedAt,
+  ]);
 
   const todayHistoryItem = useMemo(
     () =>

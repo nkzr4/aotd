@@ -101,6 +101,7 @@ export interface AllowlistTicketView {
   startedAt?: string;
   removeAt?: string;
   addAt?: string;
+  addedAt?: string;
   readyAt?: string;
   estimatedReadyAt?: string;
   serverNow?: string;

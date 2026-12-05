@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   fetchAllowlistServiceStatus,
   submitAllowlistRequest,
@@ -88,6 +88,9 @@ export const AllowlistModal: React.FC<AllowlistModalProps> = ({
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [clockOffsetMs, setClockOffsetMs] = useState(0);
   const [reloading, setReloading] = useState(false);
+  const [finalizingTooLong, setFinalizingTooLong] = useState(false);
+  const onCompleteAndReloadRef = useRef(onCompleteAndReload);
+  onCompleteAndReloadRef.current = onCompleteAndReload;
 
   useEffect(() => {
     if (!ticket?.serverNow) {
@@ -147,10 +150,48 @@ export const AllowlistModal: React.FC<AllowlistModalProps> = ({
     if (!open || ticket?.status !== 'ready') return;
     const timer = window.setTimeout(() => {
       setReloading(true);
-      onCompleteAndReload();
+      onCompleteAndReloadRef.current();
     }, 1800);
     return () => window.clearTimeout(timer);
-  }, [open, ticket?.status, onCompleteAndReload]);
+  }, [open, ticket?.status]);
+
+  const isWaiting = Boolean(
+    ticket &&
+      (ticket.status === 'queued' ||
+        ticket.status === 'processing' ||
+        ticket.status === 'removing_oldest' ||
+        ticket.status === 'adding_user')
+  );
+
+  const countdown = ticket
+    ? formatCountdownMmSs(
+        ticket.estimatedReadyAt,
+        nowMs,
+        clockOffsetMs,
+        getTicketCountdownMaxSeconds(ticket)
+      )
+    : '05:00';
+  const isFinalizing = Boolean(isWaiting && ticket?.daemonOnline && countdown === '00:00');
+
+  useEffect(() => {
+    if (!open || !isFinalizing || !ticket?.addedAt) return;
+    const timer = window.setTimeout(() => {
+      setReloading(true);
+      onCompleteAndReloadRef.current();
+    }, 2500);
+    return () => window.clearTimeout(timer);
+  }, [open, isFinalizing, ticket?.addedAt]);
+
+  useEffect(() => {
+    if (!open || !isFinalizing) {
+      setFinalizingTooLong(false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setFinalizingTooLong(true);
+    }, 15_000);
+    return () => window.clearTimeout(timer);
+  }, [open, isFinalizing]);
 
   useEffect(() => {
     if (!open) return;
@@ -168,7 +209,7 @@ export const AllowlistModal: React.FC<AllowlistModalProps> = ({
   const handleClose = () => {
     if (ticket?.status === 'ready') {
       setReloading(true);
-      onCompleteAndReload();
+      onCompleteAndReloadRef.current();
       return;
     }
     if (exiting) return;
@@ -213,25 +254,8 @@ export const AllowlistModal: React.FC<AllowlistModalProps> = ({
   const handleContinueNow = () => {
     if (reloading) return;
     setReloading(true);
-    onCompleteAndReload();
+    onCompleteAndReloadRef.current();
   };
-
-  const isWaiting =
-    ticket &&
-    (ticket.status === 'queued' ||
-      ticket.status === 'processing' ||
-      ticket.status === 'removing_oldest' ||
-      ticket.status === 'adding_user');
-
-  const countdown = ticket
-    ? formatCountdownMmSs(
-        ticket.estimatedReadyAt,
-        nowMs,
-        clockOffsetMs,
-        getTicketCountdownMaxSeconds(ticket)
-      )
-    : '05:00';
-  const isFinalizing = isWaiting && ticket.daemonOnline && countdown === '00:00';
 
   return (
     <div
@@ -371,6 +395,18 @@ export const AllowlistModal: React.FC<AllowlistModalProps> = ({
                     ? `Você também receberá um e-mail em ${ticket.email} assim que o acesso estiver liberado.`
                     : 'Mantenha ou retorne a esta página ao final da contagem para conectar sua conta.'}
                 </p>
+                {isFinalizing && finalizingTooLong && (
+                  <button
+                    type="button"
+                    className="allowlist-submit-btn"
+                    disabled={reloading}
+                    onClick={handleContinueNow}
+                  >
+                    {reloading
+                      ? 'Recarregando...'
+                      : 'Já finalizou o tempo? Recarregar e conectar'}
+                  </button>
+                )}
               </>
             ) : (
               <>

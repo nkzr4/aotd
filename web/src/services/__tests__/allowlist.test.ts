@@ -139,8 +139,8 @@ describe('allowlist frontend storage and apiClient', () => {
     });
     expect(fetchMock).toHaveBeenNthCalledWith(
       1,
-      'https://worker.example/api/allowlist/status',
-      expect.objectContaining({ method: 'GET' })
+      expect.stringMatching(/^https:\/\/worker\.example\/api\/allowlist\/status\?_t=\d+$/),
+      expect.objectContaining({ method: 'GET', cache: 'no-store' })
     );
 
     const submitted = await submitAllowlistRequest({
@@ -163,8 +163,10 @@ describe('allowlist frontend storage and apiClient', () => {
     expect(polled.status).toBe('ready');
     expect(fetchMock).toHaveBeenNthCalledWith(
       3,
-      'https://worker.example/api/allowlist/ticket/ticket-123',
-      expect.objectContaining({ method: 'GET' })
+      expect.stringMatching(
+        /^https:\/\/worker\.example\/api\/allowlist\/ticket\/ticket-123\?_t=\d+$/
+      ),
+      expect.objectContaining({ method: 'GET', cache: 'no-store' })
     );
   });
 
