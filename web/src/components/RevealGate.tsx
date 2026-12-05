@@ -79,13 +79,15 @@ export const RevealGate: React.FC<RevealGateProps> = ({
   const canOpenReveal = isAuthenticated;
 
   useEffect(() => {
+    const localNow = Date.now();
+    setNowMs(localNow);
     if (!allowlistTicket?.serverNow) {
       setClockOffsetMs(0);
       return;
     }
     const serverMs = Date.parse(allowlistTicket.serverNow);
     if (Number.isFinite(serverMs)) {
-      setClockOffsetMs(serverMs - Date.now());
+      setClockOffsetMs(serverMs - localNow);
     }
   }, [allowlistTicket?.id, allowlistTicket?.serverNow, allowlistTicket?.estimatedReadyAt]);
 

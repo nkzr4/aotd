@@ -354,4 +354,39 @@ describe('AllowlistScheduler', () => {
     });
     expect(mocks.mailer.sendUserReadyEmail).not.toHaveBeenCalled();
   });
+
+  it('still marks ticket ready and clears queue even if Gmail SMTP fails (e.g. 535 BadCredentials)', async () => {
+    const clock = createFakeClock();
+    const entry = makeEntry({ email: 'already@example.com', notifyByEmail: true });
+    const mocks = createMocks({
+      users: makeUsers(5, ['already@example.com', 'b@e.com', 'c@e.com', 'd@e.com', 'e@e.com']),
+      entry,
+    });
+
+    vi.spyOn(mocks.mailer, 'sendUserReadyEmail').mockRejectedValue(
+      new Error('Invalid login: 535-5.7.8 Username and Password not accepted')
+    );
+
+    const scheduler = new AllowlistScheduler({
+      dashboard: mocks.dashboard,
+      workerClient: mocks.workerClient,
+      mailer: mocks.mailer,
+      config: {
+        protectedEmails: new Set(),
+        siteUrl: 'https://nkzr4.github.io/album-of-the-day/',
+        adminAlertEmail: 'owner@example.com',
+        dashboardUsersUrl: 'https://developer.spotify.com/dashboard/cid/users',
+      },
+      sleep: clock.sleep,
+      now: clock.now,
+    });
+
+    const result = await scheduler.tick();
+    expect(result).toBe('processed');
+    expect(mocks.progressCalls.at(-1)).toMatchObject({
+      id: 'entry-1',
+      status: 'ready',
+      emailSent: false,
+    });
+  });
 });

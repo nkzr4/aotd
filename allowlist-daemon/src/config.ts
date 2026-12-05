@@ -73,7 +73,7 @@ export function loadConfig(options?: { requireApiConfig?: boolean }): DaemonConf
     : path.resolve(DAEMON_ROOT, rawProfileDir);
 
   const gmailUser = (process.env.GMAIL_USER ?? '').trim();
-  const gmailAppPassword = (process.env.GMAIL_APP_PASSWORD ?? '').trim();
+  const gmailAppPassword = (process.env.GMAIL_APP_PASSWORD ?? '').replace(/\s+/g, '');
   const adminAlertEmail = (process.env.ADMIN_ALERT_EMAIL ?? gmailUser).trim();
 
   return {

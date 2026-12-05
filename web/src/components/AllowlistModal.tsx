@@ -93,13 +93,15 @@ export const AllowlistModal: React.FC<AllowlistModalProps> = ({
   onCompleteAndReloadRef.current = onCompleteAndReload;
 
   useEffect(() => {
+    const localNow = Date.now();
+    setNowMs(localNow);
     if (!ticket?.serverNow) {
       setClockOffsetMs(0);
       return;
     }
     const serverMs = Date.parse(ticket.serverNow);
     if (Number.isFinite(serverMs)) {
-      setClockOffsetMs(serverMs - Date.now());
+      setClockOffsetMs(serverMs - localNow);
     }
   }, [ticket?.id, ticket?.serverNow, ticket?.estimatedReadyAt]);
 

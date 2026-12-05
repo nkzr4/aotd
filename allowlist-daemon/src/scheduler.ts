@@ -107,6 +107,23 @@ export class AllowlistScheduler {
     }
   }
 
+  private async trySendReadyEmail(entry: AllowlistEntry): Promise<boolean> {
+    if (!entry.notifyByEmail) return false;
+    try {
+      return await this.mailer.sendUserReadyEmail({
+        name: entry.name,
+        email: entry.email,
+        siteUrl: this.config.siteUrl,
+      });
+    } catch (err) {
+      console.error(
+        `[daemon] Falha ao enviar e-mail de liberação para ${entry.email} (marcando ready mesmo assim):`,
+        err
+      );
+      return false;
+    }
+  }
+
   async processEntry(
     entry: AllowlistEntry,
     initialUsers?: Awaited<ReturnType<DashboardController['listAllowlistUsers']>>
@@ -118,14 +135,7 @@ export class AllowlistScheduler {
 
       // Already present in User Management -> finalize immediately
       if (users.some((u) => u.email === targetEmail)) {
-        let emailSent = false;
-        if (entry.notifyByEmail) {
-          emailSent = await this.mailer.sendUserReadyEmail({
-            name: entry.name,
-            email: entry.email,
-            siteUrl: this.config.siteUrl,
-          });
-        }
+        const emailSent = await this.trySendReadyEmail(entry);
         await this.workerClient.progress({
           id: entry.id,
           status: 'ready',
@@ -159,14 +169,7 @@ export class AllowlistScheduler {
         await this.sleepUntil(readyMs);
 
         this.lastKnownAllowlistCount = nextCount;
-        let emailSent = false;
-        if (entry.notifyByEmail) {
-          emailSent = await this.mailer.sendUserReadyEmail({
-            name: entry.name,
-            email: entry.email,
-            siteUrl: this.config.siteUrl,
-          });
-        }
+        const emailSent = await this.trySendReadyEmail(entry);
 
         await this.workerClient.progress({
           id: entry.id,
@@ -228,14 +231,7 @@ export class AllowlistScheduler {
       await this.sleepUntil(readyMs);
 
       this.lastKnownAllowlistCount = 5;
-      let emailSent = false;
-      if (entry.notifyByEmail) {
-        emailSent = await this.mailer.sendUserReadyEmail({
-          name: entry.name,
-          email: entry.email,
-          siteUrl: this.config.siteUrl,
-        });
-      }
+      const emailSent = await this.trySendReadyEmail(entry);
 
       await this.workerClient.progress({
         id: entry.id,
