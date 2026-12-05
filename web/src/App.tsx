@@ -579,6 +579,7 @@ export const App: React.FC = () => {
     clearSpotifyToken();
     setSpotifyToken(null);
     setSpotifyUserId(null);
+    setActiveRecId(null);
     setNotice(null);
     setHistoryModalOpen(false);
     setGateResetKey((k) => k + 1);
@@ -606,7 +607,6 @@ export const App: React.FC = () => {
       {(view === 'gate' || (view === 'detail' && !activeRecommendation)) && (
         <RevealGate
           isAuthenticated={Boolean(spotifyToken)}
-          hasTodayCached={hasTodayLocal}
           isLoading={isLoading}
           resetKey={gateResetKey}
           historyCount={history.length}
@@ -662,7 +662,7 @@ export const App: React.FC = () => {
           }}
           onDelete={handleDeleteHistoryItem}
           onBackToGate={() => {
-            setView(activeRecommendation && activeRecId ? 'detail' : 'gate');
+            setView('gate');
             window.scrollTo(0, 0);
           }}
         />

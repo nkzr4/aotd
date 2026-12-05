@@ -5,7 +5,6 @@ import { formatCountdownMmSs, getTicketCountdownMaxSeconds } from './AllowlistMo
 
 interface RevealGateProps {
   isAuthenticated: boolean;
-  hasTodayCached?: boolean;
   isLoading: boolean;
   resetKey?: number;
   historyCount?: number;
@@ -58,7 +57,6 @@ const LOGOUT_ICON = (
 
 export const RevealGate: React.FC<RevealGateProps> = ({
   isAuthenticated,
-  hasTodayCached = false,
   isLoading,
   resetKey = 0,
   historyCount = 0,
@@ -78,7 +76,7 @@ export const RevealGate: React.FC<RevealGateProps> = ({
   const [showCancelLoading, setShowCancelLoading] = useState(false);
   const btnRef = useRef<HTMLButtonElement | null>(null);
   const timerRef = useRef<number | null>(null);
-  const canOpenReveal = isAuthenticated || hasTodayCached;
+  const canOpenReveal = isAuthenticated;
 
   useEffect(() => {
     if (!allowlistTicket?.serverNow) {
@@ -184,9 +182,7 @@ export const RevealGate: React.FC<RevealGateProps> = ({
     );
   }
 
-  const hasHeaderActions = Boolean(
-    (historyCount > 0 && onOpenHistory) || (!isAuthenticated && hasTodayCached) || isAuthenticated
-  );
+  const hasHeaderActions = Boolean((historyCount > 0 && onOpenHistory) || isAuthenticated);
 
   return (
     <section id="reveal-gate" className="reveal-gate" aria-label="Revelar Álbum do Dia">
@@ -208,20 +204,6 @@ export const RevealGate: React.FC<RevealGateProps> = ({
                 onClick={onOpenHistory}
               >
                 {HISTORY_ICON}
-              </button>
-            )}
-            {!isAuthenticated && hasTodayCached && (
-              <button
-                type="button"
-                className="morph-btn"
-                style={{ '--btn-w': '198px' } as React.CSSProperties}
-                data-label="Conectar Spotify"
-                aria-label="Conectar Spotify"
-                title="Conectar Spotify"
-                disabled={!isSpotifyOAuthConfigured()}
-                onClick={() => void handleConnectSpotify()}
-              >
-                {SPOTIFY_ICON}
               </button>
             )}
             {isAuthenticated && (
