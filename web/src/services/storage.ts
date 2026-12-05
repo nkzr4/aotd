@@ -1,8 +1,9 @@
-import { DailyRecommendation } from '../types';
+import { AllowlistTicketView, DailyRecommendation } from '../types';
 
 const HISTORY_KEY = 'aotd_history_v1';
 const DAILY_QUOTA_KEY = 'aotd_daily_quota_v1';
 const DAILY_CACHE_KEY = 'aotd_daily_cache_v1';
+export const ALLOWLIST_TICKET_KEY = 'aotd_allowlist_ticket_v1';
 
 export function getLocalDateIso(now: Date = new Date()): string {
   const year = now.getFullYear();
@@ -158,4 +159,32 @@ export function deleteRecommendation(
     return [];
   }
   return saveHistoryList(remaining);
+}
+
+export function loadAllowlistTicket(): AllowlistTicketView | null {
+  try {
+    const raw = localStorage.getItem(ALLOWLIST_TICKET_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as AllowlistTicketView;
+    if (!parsed?.id || !parsed?.email || !parsed?.status) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function saveAllowlistTicket(ticket: AllowlistTicketView): void {
+  try {
+    localStorage.setItem(ALLOWLIST_TICKET_KEY, JSON.stringify(ticket));
+  } catch {
+    // ignore
+  }
+}
+
+export function clearAllowlistTicket(): void {
+  try {
+    localStorage.removeItem(ALLOWLIST_TICKET_KEY);
+  } catch {
+    // ignore
+  }
 }

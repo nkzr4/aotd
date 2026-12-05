@@ -1,3 +1,4 @@
+import { handleAllowlistRoute } from './allowlist';
 import { buildFallbackRecommendation } from './fallback';
 import {
   checkGeminiAvailability,
@@ -21,7 +22,7 @@ import {
 import { DailyRecommendation, Env, RecentPlayEntry, RecommendRequest, SpotifyFinalist } from './types';
 
 const RATE_WINDOW_MS = 60_000;
-const RATE_MAX_REQ = 24;
+const RATE_MAX_REQ = 36;
 const MAX_HISTORY_ITEMS = 120;
 const ALLOWED_COVER_HOSTS = new Set([
   'i.scdn.co',
@@ -321,12 +322,35 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
   }
 
   const clientIp = request.headers.get('CF-Connecting-IP') ?? 'local';
+
+  if (path.startsWith('/api/allowlist/daemon/')) {
+    const allowlistRes = await handleAllowlistRoute(
+      request,
+      env,
+      cors,
+      clientIp,
+      isOriginAllowed(request, env)
+    );
+    if (allowlistRes) return allowlistRes;
+  }
+
   if (isRateLimited(clientIp)) {
     return jsonResponse(
       { error: 'Muitas requisições em sequência. Aguarde alguns segundos.' },
       429,
       cors
     );
+  }
+
+  if (path.startsWith('/api/allowlist/')) {
+    const allowlistRes = await handleAllowlistRoute(
+      request,
+      env,
+      cors,
+      clientIp,
+      isOriginAllowed(request, env)
+    );
+    if (allowlistRes) return allowlistRes;
   }
 
   if (request.method === 'GET' && path === '/api/history') {

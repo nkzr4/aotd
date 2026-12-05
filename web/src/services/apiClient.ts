@@ -1,4 +1,9 @@
-import { DailyRecommendation, ProfileSource } from '../types';
+import {
+  AllowlistServiceStatus,
+  AllowlistTicketView,
+  DailyRecommendation,
+  ProfileSource,
+} from '../types';
 import { getLocalTzOffsetMinutes } from './storage';
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL ?? '').trim().replace(/\/+$/, '');
@@ -149,4 +154,78 @@ export async function requestRecommendationViaApi(
     );
   }
   return body;
+}
+
+export async function fetchAllowlistServiceStatus(): Promise<AllowlistServiceStatus> {
+  if (!API_BASE) {
+    throw new Error('VITE_API_BASE_URL não configurado.');
+  }
+  const res = await fetch(`${API_BASE}/api/allowlist/status`, {
+    method: 'GET',
+    signal: AbortSignal.timeout(5000),
+  });
+  const body = (await res.json()) as AllowlistServiceStatus & { error?: string; code?: string };
+  if (!res.ok) {
+    throw new ApiHttpError(
+      body.error || `Falha ao verificar fila da allowlist (HTTP ${res.status}).`,
+      res.status,
+      body.code
+    );
+  }
+  return body;
+}
+
+export async function submitAllowlistRequest(payload: {
+  name: string;
+  email: string;
+  website?: string;
+}): Promise<{ deduplicated: boolean; ticket: AllowlistTicketView }> {
+  if (!API_BASE) {
+    throw new Error('VITE_API_BASE_URL não configurado.');
+  }
+  const res = await fetch(`${API_BASE}/api/allowlist/request`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const body = (await res.json()) as {
+    deduplicated?: boolean;
+    ticket?: AllowlistTicketView;
+    error?: string;
+    code?: string;
+  };
+  if (!res.ok || !body.ticket) {
+    throw new ApiHttpError(
+      body.error || `Não foi possível registrar seu pedido (HTTP ${res.status}).`,
+      res.status,
+      body.code
+    );
+  }
+  return {
+    deduplicated: Boolean(body.deduplicated),
+    ticket: body.ticket,
+  };
+}
+
+export async function fetchAllowlistTicket(ticketId: string): Promise<AllowlistTicketView> {
+  if (!API_BASE) {
+    throw new Error('VITE_API_BASE_URL não configurado.');
+  }
+  const res = await fetch(`${API_BASE}/api/allowlist/ticket/${encodeURIComponent(ticketId)}`, {
+    method: 'GET',
+    signal: AbortSignal.timeout(5000),
+  });
+  const body = (await res.json()) as {
+    ticket?: AllowlistTicketView;
+    error?: string;
+    code?: string;
+  };
+  if (!res.ok || !body.ticket) {
+    throw new ApiHttpError(
+      body.error || `Não foi possível consultar seu pedido (HTTP ${res.status}).`,
+      res.status,
+      body.code
+    );
+  }
+  return body.ticket;
 }

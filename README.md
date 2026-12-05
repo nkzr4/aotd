@@ -72,3 +72,48 @@ npm run dev
 2. Suba o repositório para o GitHub na branch `main`.
 3. Em **Settings → Secrets and variables → Actions → Variables**, adicione `VITE_API_BASE_URL` (URL do seu Worker) e `VITE_SPOTIFY_CLIENT_ID`.
 4. Em **Settings → Pages → Build and deployment → Source**, selecione **GitHub Actions**. O workflow [.github/workflows/deploy-pages.yml](.github/workflows/deploy-pages.yml) testa, compila e publica `web/dist/` automaticamente.
+
+---
+
+## Fila Automática da Allowlist (`allowlist-daemon/`)
+
+Quando um usuário tenta se conectar via Spotify OAuth e recebe erro `403` (conta fora das 5 vagas do *Development Mode*), o site abre automaticamente um formulário para entrar na fila da allowlist com nome e e-mail do Spotify.
+
+- **Daemon online (ciclo de 5 minutos por vaga):** quando há 5 usuários no *User Management*, aos `4:00` o daemon local (Chromium via `playwright-core` com perfil persistente) remove o usuário #1 elegível (respeitando `PROTECTED_EMAILS`), aos `4:40` adiciona o próximo da fila e aos `5:00` libera o acesso. Se houver menos de 5 usuários, adiciona imediatamente (~20s).
+- **Daemon offline (notificação por e-mail):** se o daemon local não estiver rodando ou a sessão do Spotify for Developers expirar, o site avisa o usuário e o daemon envia um e-mail via **Gmail SMTP (Senha de App)** assim que a conta for adicionada.
+
+### Configuração do Worker (`worker/`)
+
+Defina o segredo compartilhado entre o Worker e o daemon local:
+
+```bash
+cd worker
+npx wrangler secret put ALLOWLIST_ADMIN_TOKEN
+```
+
+### Configuração do Daemon Local (`allowlist-daemon/`)
+
+1. Instale as dependências e crie o `.env`:
+   ```bash
+   cd allowlist-daemon
+   npm install
+   cp .env.example .env
+   ```
+2. Preencha no `.env`:
+   - `API_BASE_URL` e `ALLOWLIST_ADMIN_TOKEN` (igual ao segredo do Worker)
+   - `SPOTIFY_CLIENT_ID` (e opcionalmente `PROTECTED_EMAILS=seu@email.com`)
+   - `GMAIL_USER`, `GMAIL_APP_PASSWORD` (Senha de App da conta Google) e `ADMIN_ALERT_EMAIL`
+3. Faça login uma vez no Spotify for Developers (abre o Chromium visível):
+   ```bash
+   npm run allowlist:login
+   ```
+4. Valide os seletores da página *User Management* (somente leitura):
+   ```bash
+   npm run allowlist:inspect
+   ```
+5. Rode em segundo plano pelo terminal ou instale o serviço opcional `systemd --user`:
+   ```bash
+   npm start
+   # ou, para iniciar automaticamente com o sistema:
+   npm run service:install
+   ```

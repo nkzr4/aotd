@@ -3,6 +3,66 @@ export interface Env {
   GEMINI_API_KEY?: string;
   GEMINI_MODEL?: string;
   ALLOWED_ORIGINS?: string;
+  ALLOWLIST_ADMIN_TOKEN?: string;
+}
+
+export type AllowlistTicketStatus =
+  | 'queued'
+  | 'processing'
+  | 'removing_oldest'
+  | 'adding_user'
+  | 'ready'
+  | 'failed';
+
+export interface AllowlistEntry {
+  id: string;
+  name: string;
+  email: string;
+  createdAt: string;
+  status: AllowlistTicketStatus;
+  notifyByEmail: boolean;
+  emailSent: boolean;
+  fastTrack: boolean;
+  startedAt?: string;
+  removeAt?: string;
+  addAt?: string;
+  readyAt?: string;
+  completedAt?: string;
+  errorMessage?: string;
+}
+
+export interface DaemonHeartbeat {
+  online: boolean;
+  lastSeenAt: string | null;
+  reason?: string;
+  allowlistCount?: number;
+}
+
+export interface AllowlistState {
+  queue: AllowlistEntry[];
+  recent: AllowlistEntry[];
+  daemon: DaemonHeartbeat;
+}
+
+export interface AllowlistTicketView {
+  id: string;
+  name: string;
+  email: string;
+  status: AllowlistTicketStatus;
+  position: number;
+  queueLength: number;
+  daemonOnline: boolean;
+  notifyByEmail: boolean;
+  emailSent: boolean;
+  fastTrack: boolean;
+  createdAt: string;
+  startedAt?: string;
+  removeAt?: string;
+  addAt?: string;
+  readyAt?: string;
+  estimatedReadyAt?: string;
+  completedAt?: string;
+  errorMessage?: string;
 }
 
 export type ProfileSource = 'spotify_oauth';

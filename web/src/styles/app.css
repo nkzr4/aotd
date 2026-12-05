@@ -2796,6 +2796,260 @@ input {
   }
 }
 
+/* Allowlist Waitlist Modal & Gate Banner */
+.allowlist-modal {
+  position: relative;
+  width: min(490px, 100%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: 14px;
+  padding: 32px 28px 28px;
+  background: var(--surface);
+  backdrop-filter: blur(22px) saturate(1.18);
+  -webkit-backdrop-filter: blur(22px) saturate(1.18);
+  border: 1px solid var(--divider);
+  box-shadow: var(--shadow);
+  animation: toastFloatIn 0.28s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.allowlist-modal.is-exiting {
+  animation: toastFloatOut 0.22s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
+.allowlist-modal-title {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: clamp(1.28rem, 3vw, 1.58rem);
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  line-height: 1.2;
+  color: var(--text);
+}
+
+.allowlist-modal-copy {
+  margin: 0;
+  max-width: 42ch;
+  font-size: 0.92rem;
+  line-height: 1.55;
+  color: var(--muted);
+}
+
+.allowlist-modal-copy strong {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.allowlist-status-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 6px 12px;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  border: 1px solid transparent;
+}
+
+.allowlist-status-pill.is-online {
+  background: var(--tier-high-bg);
+  color: var(--tier-high-ink);
+  border-color: rgba(56, 188, 189, 0.36);
+}
+
+.allowlist-status-pill.is-offline {
+  background: var(--tier-mid-bg);
+  color: var(--tier-mid-ink);
+  border-color: rgba(255, 250, 114, 0.34);
+}
+
+.allowlist-status-pill.is-neutral {
+  background: rgba(255, 255, 255, 0.07);
+  color: var(--muted);
+  border-color: var(--divider);
+}
+
+.allowlist-form {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 4px;
+  text-align: left;
+}
+
+.allowlist-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.allowlist-field > span {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--muted);
+  letter-spacing: 0.02em;
+}
+
+.allowlist-input {
+  width: 100%;
+  padding: 11px 13px;
+  background: rgba(12, 6, 16, 0.52);
+  border: 1px solid var(--divider);
+  border-radius: 6px;
+  color: var(--text);
+  font-size: 0.95rem;
+  transition: border-color 0.18s ease, box-shadow 0.18s ease;
+}
+
+.allowlist-input::placeholder {
+  color: rgba(215, 199, 222, 0.45);
+}
+
+.allowlist-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(56, 188, 189, 0.18);
+}
+
+.allowlist-hp {
+  position: absolute;
+  left: -9999px;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.allowlist-error {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: rgba(255, 108, 130, 0.14);
+  border: 1px solid rgba(255, 108, 130, 0.36);
+  color: #ffc8d1;
+  font-size: 0.86rem;
+  line-height: 1.45;
+  text-align: center;
+}
+
+.allowlist-submit-btn {
+  width: 100%;
+  margin-top: 4px;
+  height: 48px;
+  border: none;
+  border-radius: 6px;
+  background: var(--btn-rest-bg);
+  color: var(--btn-rest-ink);
+  font-size: 0.94rem;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background-color 0.18s ease, color 0.18s ease, transform 0.16s ease;
+}
+
+.allowlist-submit-btn:hover:not(:disabled) {
+  background: var(--btn-hover-bg);
+  color: var(--btn-hover-ink);
+  transform: translateY(-1px);
+}
+
+.allowlist-submit-btn:disabled {
+  opacity: 0.65;
+  cursor: not-allowed;
+}
+
+.allowlist-countdown {
+  font-family: var(--font-display);
+  font-size: clamp(2.4rem, 7vw, 3.2rem);
+  font-weight: 700;
+  line-height: 1.05;
+  letter-spacing: 0.04em;
+  font-variant-numeric: tabular-nums;
+  color: var(--accent-2);
+  text-shadow: 0 6px 24px rgba(255, 250, 114, 0.22);
+}
+
+.allowlist-stage {
+  margin: 0;
+  font-size: 0.96rem;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.allowlist-gate-banner {
+  width: 100%;
+  margin-top: 6px;
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  padding: 10px 12px;
+  background: var(--surface-alt);
+  border: 1px solid var(--divider);
+  border-radius: 6px;
+  text-align: left;
+}
+
+.allowlist-gate-banner-btn {
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+  border: none;
+  padding: 0;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.allowlist-gate-banner-kicker {
+  font-size: 0.74rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: var(--accent);
+}
+
+.allowlist-gate-banner-detail {
+  font-size: 0.88rem;
+  font-weight: 500;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+
+.allowlist-gate-dismiss {
+  flex-shrink: 0;
+  align-self: center;
+  width: 26px;
+  height: 26px;
+  border: none;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--muted);
+  font-size: 1rem;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.allowlist-gate-dismiss:hover {
+  background: rgba(255, 255, 255, 0.14);
+  color: var(--text);
+}
+
+@media (max-width: 520px) {
+  .allowlist-modal {
+    padding: 26px 18px 22px;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;

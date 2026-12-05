@@ -1,0 +1,488 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  CYCLE_DURATION_MS,
+  DAEMON_OFFLINE_THRESHOLD_MS,
+  FAST_TRACK_MS,
+  KV_HEARTBEAT_WRITE_INTERVAL_MS,
+  MAX_QUEUE_SIZE,
+  REENTRY_COOLDOWN_MS,
+  resetAllowlistStateForTests,
+} from '../allowlist';
+import { handleRequest } from '../index';
+import { Env } from '../types';
+
+function createTrackedKv() {
+  const store = new Map<string, string>();
+  let putCount = 0;
+  let getCount = 0;
+  const kv = {
+    get: async (key: string, type?: string) => {
+      getCount += 1;
+      const val = store.get(key) ?? null;
+      if (val === null) return null;
+      return type === 'json' ? JSON.parse(val) : val;
+    },
+    put: async (key: string, value: string) => {
+      putCount += 1;
+      store.set(key, String(value));
+    },
+    delete: async (key: string) => {
+      store.delete(key);
+    },
+    list: async () => ({ keys: [], list_complete: true, cacheStatus: null }),
+    getWithMetadata: async () => ({ value: null, metadata: null, cacheStatus: null }),
+  } as unknown as KVNamespace;
+
+  return {
+    kv,
+    getPutCount: () => putCount,
+    getGetCount: () => getCount,
+    resetCounts: () => {
+      putCount = 0;
+      getCount = 0;
+    },
+  };
+}
+
+function makeEnv(kv: KVNamespace, token = 'secret-admin-token'): Env {
+  return {
+    AOTD_STORE: kv,
+    ALLOWLIST_ADMIN_TOKEN: token,
+    ALLOWED_ORIGINS: 'https://nkzr4.github.io',
+  };
+}
+
+function makeReq(
+  path: string,
+  options: {
+    method?: string;
+    body?: unknown;
+    origin?: string;
+    ip?: string;
+    token?: string;
+  } = {}
+): Request {
+  const headers: Record<string, string> = {};
+  if (options.origin !== undefined) {
+    headers.Origin = options.origin;
+  } else {
+    headers.Origin = 'https://nkzr4.github.io';
+  }
+  if (options.ip) {
+    headers['CF-Connecting-IP'] = options.ip;
+  }
+  if (options.token) {
+    headers.Authorization = `Bearer ${options.token}`;
+  }
+  if (options.body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+  }
+  return new Request(`https://worker.example${path}`, {
+    method: options.method ?? 'GET',
+    headers,
+    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+  });
+}
+
+describe('allowlist waitlist worker routes', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-05T12:00:00.000Z'));
+    resetAllowlistStateForTests();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('enforces daemon authentication (503 unconfigured, 401 bad token, 200 valid)', async () => {
+    const { kv } = createTrackedKv();
+
+    const unconfiguredRes = await handleRequest(
+      makeReq('/api/allowlist/daemon/poll', { token: 'anything' }),
+      { AOTD_STORE: kv }
+    );
+    expect(unconfiguredRes.status).toBe(503);
+
+    const noTokenRes = await handleRequest(
+      makeReq('/api/allowlist/daemon/poll'),
+      makeEnv(kv)
+    );
+    expect(noTokenRes.status).toBe(401);
+
+    const wrongTokenRes = await handleRequest(
+      makeReq('/api/allowlist/daemon/poll', { token: 'wrong-token' }),
+      makeEnv(kv)
+    );
+    expect(wrongTokenRes.status).toBe(401);
+
+    const okRes = await handleRequest(
+      makeReq('/api/allowlist/daemon/poll', { token: 'secret-admin-token' }),
+      makeEnv(kv)
+    );
+    expect(okRes.status).toBe(200);
+    const body = (await okRes.json()) as { hasPending: boolean; queueLength: number };
+    expect(body.hasPending).toBe(false);
+    expect(body.queueLength).toBe(0);
+  });
+
+  it('reports daemon online/offline status and expires after 5 minutes without heartbeat', async () => {
+    const { kv } = createTrackedKv();
+    const env = makeEnv(kv);
+
+    const initial = await handleRequest(makeReq('/api/allowlist/status', { ip: '1.1.1.1' }), env);
+    expect(initial.status).toBe(200);
+    expect(await initial.json()).toMatchObject({
+      daemonOnline: false,
+      queueLength: 0,
+      maxQueueSize: MAX_QUEUE_SIZE,
+    });
+
+    await handleRequest(
+      makeReq('/api/allowlist/daemon/heartbeat', {
+        method: 'POST',
+        token: 'secret-admin-token',
+        body: { online: true, allowlistCount: 5 },
+      }),
+      env
+    );
+
+    const onlineRes = await handleRequest(makeReq('/api/allowlist/status', { ip: '1.1.1.1' }), env);
+    expect(await onlineRes.json()).toMatchObject({
+      daemonOnline: true,
+      allowlistCount: 5,
+    });
+
+    vi.advanceTimersByTime(DAEMON_OFFLINE_THRESHOLD_MS + 1000);
+    const expiredRes = await handleRequest(makeReq('/api/allowlist/status', { ip: '1.1.1.1' }), env);
+    expect(await expiredRes.json()).toMatchObject({
+      daemonOnline: false,
+    });
+  });
+
+  it('throttles heartbeat KV writes to every 3 minutes unless state transitions', async () => {
+    const tracker = createTrackedKv();
+    const env = makeEnv(tracker.kv);
+
+    // 1st heartbeat transitions offline -> online: writes immediately
+    await handleRequest(
+      makeReq('/api/allowlist/daemon/heartbeat', {
+        method: 'POST',
+        token: 'secret-admin-token',
+        body: { online: true, allowlistCount: 5 },
+      }),
+      env
+    );
+    expect(tracker.getPutCount()).toBe(1);
+
+    // 30s later, same state: skipped KV write
+    vi.advanceTimersByTime(30_000);
+    await handleRequest(
+      makeReq('/api/allowlist/daemon/heartbeat', {
+        method: 'POST',
+        token: 'secret-admin-token',
+        body: { online: true, allowlistCount: 5 },
+      }),
+      env
+    );
+    expect(tracker.getPutCount()).toBe(1);
+
+    // After 3 minutes elapsed: writes to refresh lastSeenAt in KV
+    vi.advanceTimersByTime(KV_HEARTBEAT_WRITE_INTERVAL_MS);
+    await handleRequest(
+      makeReq('/api/allowlist/daemon/heartbeat', {
+        method: 'POST',
+        token: 'secret-admin-token',
+        body: { online: true, allowlistCount: 5 },
+      }),
+      env
+    );
+    expect(tracker.getPutCount()).toBe(2);
+
+    // State transition (allowlistCount changes or online -> false): writes immediately
+    vi.advanceTimersByTime(10_000);
+    await handleRequest(
+      makeReq('/api/allowlist/daemon/heartbeat', {
+        method: 'POST',
+        token: 'secret-admin-token',
+        body: { online: false, reason: 'shutdown', allowlistCount: 5 },
+      }),
+      env
+    );
+    expect(tracker.getPutCount()).toBe(3);
+  });
+
+  it('validates input, rejects honeypot, deduplicates active email, enforces IP limit and max queue cap', async () => {
+    const { kv } = createTrackedKv();
+    const env = makeEnv(kv);
+
+    // Honeypot filled
+    const hpRes = await handleRequest(
+      makeReq('/api/allowlist/request', {
+        method: 'POST',
+        ip: '2.2.2.2',
+        body: { name: 'Bot', email: 'bot@example.com', website: 'https://spam.invalid' },
+      }),
+      env
+    );
+    expect(hpRes.status).toBe(400);
+
+    // Invalid email / short name
+    const badRes = await handleRequest(
+      makeReq('/api/allowlist/request', {
+        method: 'POST',
+        ip: '2.2.2.2',
+        body: { name: 'A', email: 'not-an-email' },
+      }),
+      env
+    );
+    expect(badRes.status).toBe(400);
+
+    // Valid submission while daemon offline -> notifyByEmail = true
+    const createRes = await handleRequest(
+      makeReq('/api/allowlist/request', {
+        method: 'POST',
+        ip: '2.2.2.2',
+        body: { name: '  Maria Silva  ', email: 'Maria@Example.com' },
+      }),
+      env
+    );
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json()) as {
+      deduplicated: boolean;
+      ticket: { id: string; name: string; email: string; notifyByEmail: boolean; position: number };
+    };
+    expect(created.deduplicated).toBe(false);
+    expect(created.ticket.name).toBe('Maria Silva');
+    expect(created.ticket.email).toBe('maria@example.com');
+    expect(created.ticket.notifyByEmail).toBe(true);
+    expect(created.ticket.position).toBe(1);
+
+    // Deduplication returns same ticket with 200
+    const dupRes = await handleRequest(
+      makeReq('/api/allowlist/request', {
+        method: 'POST',
+        ip: '2.2.2.2',
+        body: { name: 'Maria', email: 'MARIA@example.com' },
+      }),
+      env
+    );
+    expect(dupRes.status).toBe(200);
+    const dupBody = (await dupRes.json()) as { deduplicated: boolean; ticket: { id: string } };
+    expect(dupBody.deduplicated).toBe(true);
+    expect(dupBody.ticket.id).toBe(created.ticket.id);
+
+    // Per-IP limit: 2 more new entries allowed (total 3), 4th from same IP rejected with 429
+    for (const idx of [2, 3]) {
+      const r = await handleRequest(
+        makeReq('/api/allowlist/request', {
+          method: 'POST',
+          ip: '2.2.2.2',
+          body: { name: `User ${idx}`, email: `user${idx}@example.com` },
+        }),
+        env
+      );
+      expect(r.status).toBe(201);
+    }
+    const rateLimitedRes = await handleRequest(
+      makeReq('/api/allowlist/request', {
+        method: 'POST',
+        ip: '2.2.2.2',
+        body: { name: 'User 4', email: 'user4@example.com' },
+      }),
+      env
+    );
+    expect(rateLimitedRes.status).toBe(429);
+
+    // Fill queue up to MAX_QUEUE_SIZE from distinct IPs, then verify 21st returns 503
+    for (let i = 4; i <= MAX_QUEUE_SIZE; i += 1) {
+      const r = await handleRequest(
+        makeReq('/api/allowlist/request', {
+          method: 'POST',
+          ip: `10.0.0.${i}`,
+          body: { name: `Queue ${i}`, email: `queue${i}@example.com` },
+        }),
+        env
+      );
+      expect(r.status).toBe(201);
+    }
+    const fullRes = await handleRequest(
+      makeReq('/api/allowlist/request', {
+        method: 'POST',
+        ip: '10.0.0.99',
+        body: { name: 'Overflow', email: 'overflow@example.com' },
+      }),
+      env
+    );
+    expect(fullRes.status).toBe(503);
+    expect(await fullRes.json()).toMatchObject({ code: 'WAITLIST_FULL' });
+  });
+
+  it('tracks notifyByEmail transitions, full 5-min vs fast-track claim, chained ETAs, and re-entry cooldown', async () => {
+    const { kv } = createTrackedKv();
+    const env = makeEnv(kv);
+
+    // Daemon comes online with 5 users
+    await handleRequest(
+      makeReq('/api/allowlist/daemon/heartbeat', {
+        method: 'POST',
+        token: 'secret-admin-token',
+        body: { online: true, allowlistCount: 5 },
+      }),
+      env
+    );
+
+    // Two users enter while daemon is online -> notifyByEmail = false, chained ETAs (~5m, ~10m)
+    const r1 = await handleRequest(
+      makeReq('/api/allowlist/request', {
+        method: 'POST',
+        ip: '3.3.3.1',
+        body: { name: 'User One', email: 'one@example.com' },
+      }),
+      env
+    );
+    const t1 = ((await r1.json()) as { ticket: any }).ticket;
+    expect(t1.notifyByEmail).toBe(false);
+    expect(t1.position).toBe(1);
+
+    const r2 = await handleRequest(
+      makeReq('/api/allowlist/request', {
+        method: 'POST',
+        ip: '3.3.3.2',
+        body: { name: 'User Two', email: 'two@example.com' },
+      }),
+      env
+    );
+    const t2 = ((await r2.json()) as { ticket: any }).ticket;
+    expect(t2.notifyByEmail).toBe(false);
+    expect(t2.position).toBe(2);
+    expect(Date.parse(t2.estimatedReadyAt) - Date.parse(t1.estimatedReadyAt)).toBe(
+      CYCLE_DURATION_MS
+    );
+
+    // Claim #1 with 5 users -> full 5-min schedule
+    const claim1Res = await handleRequest(
+      makeReq('/api/allowlist/daemon/claim', {
+        method: 'POST',
+        token: 'secret-admin-token',
+        body: { allowlistCount: 5 },
+      }),
+      env
+    );
+    const claim1 = ((await claim1Res.json()) as { entry: any }).entry;
+    expect(claim1.id).toBe(t1.id);
+    expect(claim1.fastTrack).toBe(false);
+    expect(claim1.removeAt).toBeDefined();
+    expect(claim1.addAt).toBeDefined();
+    expect(claim1.readyAt).toBeDefined();
+
+    // Progress #1 through removing_oldest -> adding_user -> ready
+    await handleRequest(
+      makeReq('/api/allowlist/daemon/progress', {
+        method: 'POST',
+        token: 'secret-admin-token',
+        body: { id: t1.id, status: 'removing_oldest' },
+      }),
+      env
+    );
+    await handleRequest(
+      makeReq('/api/allowlist/daemon/progress', {
+        method: 'POST',
+        token: 'secret-admin-token',
+        body: { id: t1.id, status: 'adding_user' },
+      }),
+      env
+    );
+    await handleRequest(
+      makeReq('/api/allowlist/daemon/progress', {
+        method: 'POST',
+        token: 'secret-admin-token',
+        body: { id: t1.id, status: 'ready', allowlistCount: 5, emailSent: false },
+      }),
+      env
+    );
+
+    // Check ticket #1 is ready and ticket #2 shifted to position 1
+    const check1 = await handleRequest(
+      makeReq(`/api/allowlist/ticket/${t1.id}`, { ip: '3.3.3.1' }),
+      env
+    );
+    expect((await check1.json()) as { ticket: any }).toMatchObject({
+      ticket: { status: 'ready', position: 0 },
+    });
+
+    const check2 = await handleRequest(
+      makeReq(`/api/allowlist/ticket/${t2.id}`, { ip: '3.3.3.2' }),
+      env
+    );
+    expect((await check2.json()) as { ticket: any }).toMatchObject({
+      ticket: { status: 'queued', position: 1 },
+    });
+
+    // Re-entry by #1 within 10-min cooldown is blocked with 429
+    const cooldownRes = await handleRequest(
+      makeReq('/api/allowlist/request', {
+        method: 'POST',
+        ip: '3.3.3.9',
+        body: { name: 'User One', email: 'one@example.com' },
+      }),
+      env
+    );
+    expect(cooldownRes.status).toBe(429);
+    expect(await cooldownRes.json()).toMatchObject({ code: 'WAITLIST_COOLDOWN' });
+
+    // Daemon goes offline while #2 is waiting -> #2 becomes notifyByEmail = true
+    await handleRequest(
+      makeReq('/api/allowlist/daemon/heartbeat', {
+        method: 'POST',
+        token: 'secret-admin-token',
+        body: { online: false, reason: 'session_expired', allowlistCount: 4 },
+      }),
+      env
+    );
+
+    // Daemon comes back online and claims #2 with 4 users -> fastTrack = true and notifyByEmail = true
+    await handleRequest(
+      makeReq('/api/allowlist/daemon/heartbeat', {
+        method: 'POST',
+        token: 'secret-admin-token',
+        body: { online: true, allowlistCount: 4 },
+      }),
+      env
+    );
+    const claim2Res = await handleRequest(
+      makeReq('/api/allowlist/daemon/claim', {
+        method: 'POST',
+        token: 'secret-admin-token',
+        body: { allowlistCount: 4 },
+      }),
+      env
+    );
+    const claim2 = ((await claim2Res.json()) as { entry: any }).entry;
+    expect(claim2.id).toBe(t2.id);
+    expect(claim2.fastTrack).toBe(true);
+    expect(claim2.notifyByEmail).toBe(true);
+    expect(Date.parse(claim2.readyAt) - Date.parse(claim2.startedAt)).toBe(FAST_TRACK_MS);
+
+    // After cooldown expires, User One can re-enter
+    vi.advanceTimersByTime(REENTRY_COOLDOWN_MS + 1000);
+    await handleRequest(
+      makeReq('/api/allowlist/daemon/heartbeat', {
+        method: 'POST',
+        token: 'secret-admin-token',
+        body: { online: true, allowlistCount: 5 },
+      }),
+      env
+    );
+    const reentryRes = await handleRequest(
+      makeReq('/api/allowlist/request', {
+        method: 'POST',
+        ip: '3.3.3.9',
+        body: { name: 'User One', email: 'one@example.com' },
+      }),
+      env
+    );
+    expect(reentryRes.status).toBe(201);
+  });
+});

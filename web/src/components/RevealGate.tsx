@@ -1,5 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { isSpotifyOAuthConfigured, startSpotifyOAuth } from '../services/spotifyOAuth';
+import { AllowlistTicketView } from '../types';
+import { formatCountdownMmSs } from './AllowlistModal';
 
 interface RevealGateProps {
   isAuthenticated: boolean;
@@ -7,6 +9,9 @@ interface RevealGateProps {
   isLoading: boolean;
   resetKey?: number;
   historyCount?: number;
+  allowlistTicket?: AllowlistTicketView | null;
+  onOpenAllowlistModal?: () => void;
+  onDismissAllowlistTicket?: () => void;
   onReveal: () => void;
   onOpenHistory?: () => void;
   onDisconnect: () => void;
@@ -55,15 +60,35 @@ export const RevealGate: React.FC<RevealGateProps> = ({
   isLoading,
   resetKey = 0,
   historyCount = 0,
+  allowlistTicket = null,
+  onOpenAllowlistModal,
+  onDismissAllowlistTicket,
   onReveal,
   onOpenHistory,
   onDisconnect,
   onError,
 }) => {
   const [clicked, setClicked] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const btnRef = useRef<HTMLButtonElement | null>(null);
   const timerRef = useRef<number | null>(null);
   const canOpenReveal = isAuthenticated || hasTodayCached;
+
+  const isTicketActiveOnline = Boolean(
+    allowlistTicket &&
+      allowlistTicket.daemonOnline &&
+      (allowlistTicket.status === 'queued' ||
+        allowlistTicket.status === 'processing' ||
+        allowlistTicket.status === 'removing_oldest' ||
+        allowlistTicket.status === 'adding_user')
+  );
+
+  useEffect(() => {
+    if (!isTicketActiveOnline) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [isTicketActiveOnline, allowlistTicket?.estimatedReadyAt]);
 
   useEffect(() => {
     if (!isLoading) {
@@ -199,6 +224,45 @@ export const RevealGate: React.FC<RevealGateProps> = ({
               <p className="gate-lock-hint">
                 Configure <code>VITE_SPOTIFY_CLIENT_ID</code> para habilitar o login OAuth.
               </p>
+            )}
+            {allowlistTicket && (
+              <div className="allowlist-gate-banner">
+                <button
+                  type="button"
+                  className="allowlist-gate-banner-btn"
+                  onClick={onOpenAllowlistModal}
+                >
+                  <span className="allowlist-gate-banner-kicker">
+                    {allowlistTicket.status === 'ready'
+                      ? 'Allowlist liberada'
+                      : allowlistTicket.status === 'failed'
+                        ? 'Atenção na allowlist'
+                        : allowlistTicket.daemonOnline
+                          ? `Fila da allowlist • Posição #${Math.max(1, allowlistTicket.position)}`
+                          : 'Fila da allowlist (automação offline)'}
+                  </span>
+                  <span className="allowlist-gate-banner-detail">
+                    {allowlistTicket.status === 'ready'
+                      ? 'Sua conta já pode conectar ao Spotify'
+                      : allowlistTicket.status === 'failed'
+                        ? 'Toque para corrigir seus dados'
+                        : allowlistTicket.daemonOnline
+                          ? `Tempo estimado: ${formatCountdownMmSs(allowlistTicket.estimatedReadyAt, nowMs)}`
+                          : `Você receberá um e-mail em ${allowlistTicket.email}`}
+                  </span>
+                </button>
+                {onDismissAllowlistTicket && (
+                  <button
+                    type="button"
+                    className="allowlist-gate-dismiss"
+                    onClick={onDismissAllowlistTicket}
+                    aria-label="Dispensar aviso da fila"
+                    title="Dispensar aviso da fila"
+                  >
+                    &times;
+                  </button>
+                )}
+              </div>
             )}
           </div>
         ) : (

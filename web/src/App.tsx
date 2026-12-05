@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { AllowlistModal } from './components/AllowlistModal';
 import { FloatingNotice, FloatingToast } from './components/FloatingToast';
 import { HistoryModal } from './components/HistoryModal';
 import { HistoryView } from './components/HistoryView';
@@ -10,6 +11,7 @@ import {
   ApiHttpError,
   checkGeminiServiceStatus,
   deleteRemoteHistoryItem,
+  fetchAllowlistTicket,
   fetchRemoteHistory,
   isWorkerConfigured,
   requestRecommendationViaApi,
@@ -23,20 +25,24 @@ import {
   getStoredSpotifyUserId,
   SPOTIFY_ALLOWLIST_MSG,
   SpotifyAllowlistError,
+  startSpotifyOAuth,
 } from './services/spotifyOAuth';
 import {
+  clearAllowlistTicket,
   deleteRecommendation,
   getLocalDateIso,
   hasUsedDailyQuota,
+  loadAllowlistTicket,
   loadAnyCachedDailyRecommendation,
   loadCachedDailyRecommendation,
   loadHistory,
   markDailyQuotaUsed,
+  saveAllowlistTicket,
   saveCachedDailyRecommendation,
   saveHistoryList,
   saveRecommendation,
 } from './services/storage';
-import { DailyRecommendation } from './types';
+import { AllowlistTicketView, DailyRecommendation } from './types';
 
 type AppView = 'gate' | 'detail' | 'history';
 
@@ -98,10 +104,32 @@ export const App: React.FC = () => {
   const [isLoading, setIsLoading] = useState(false);
   const [notice, setNotice] = useState<FloatingNotice | null>(null);
   const [gateResetKey, setGateResetKey] = useState(0);
+  const [allowlistModalOpen, setAllowlistModalOpen] = useState(false);
+  const [allowlistTicket, setAllowlistTicket] = useState<AllowlistTicketView | null>(() =>
+    loadAllowlistTicket()
+  );
 
   const triggerGateNotice = (message: string, tag = 'Atenção') => {
     setNotice({ tag, message });
     setGateResetKey((k) => k + 1);
+  };
+
+  const openAllowlistFlow = (fallbackMessage?: string) => {
+    clearSpotifyToken();
+    setSpotifyToken(null);
+    setSpotifyUserId(null);
+    setGateResetKey((k) => k + 1);
+    if (!isWorkerConfigured()) {
+      triggerGateNotice(fallbackMessage || SPOTIFY_ALLOWLIST_MSG, 'Acesso restrito');
+      return;
+    }
+    setNotice(null);
+    setAllowlistModalOpen(true);
+  };
+
+  const handleClearAllowlistTicket = () => {
+    clearAllowlistTicket();
+    setAllowlistTicket(null);
   };
 
   useEffect(() => {
@@ -113,6 +141,8 @@ export const App: React.FC = () => {
           setSpotifyToken(res.accessToken);
           if (res.userId) setSpotifyUserId(res.userId);
           setNotice(null);
+          handleClearAllowlistTicket();
+          setAllowlistModalOpen(false);
         } else {
           const existingToken = getStoredSpotifyToken();
           if (existingToken && !getStoredSpotifyUserId()) {
@@ -123,10 +153,7 @@ export const App: React.FC = () => {
               .catch((err) => {
                 if (!mounted) return;
                 if (err instanceof SpotifyAllowlistError) {
-                  clearSpotifyToken();
-                  setSpotifyToken(null);
-                  setSpotifyUserId(null);
-                  triggerGateNotice(err.message, 'Acesso restrito');
+                  openAllowlistFlow(err.message);
                 }
               });
           }
@@ -135,10 +162,7 @@ export const App: React.FC = () => {
       .catch((err) => {
         if (!mounted) return;
         if (err instanceof SpotifyAllowlistError) {
-          clearSpotifyToken();
-          setSpotifyToken(null);
-          setSpotifyUserId(null);
-          triggerGateNotice(err.message, 'Acesso restrito');
+          openAllowlistFlow(err.message);
           return;
         }
         triggerGateNotice(
@@ -177,10 +201,7 @@ export const App: React.FC = () => {
           err instanceof ApiHttpError &&
           (err.status === 403 || err.code === 'SPOTIFY_NOT_ALLOWLISTED')
         ) {
-          clearSpotifyToken();
-          setSpotifyToken(null);
-          setSpotifyUserId(null);
-          triggerGateNotice(err.message || SPOTIFY_ALLOWLIST_MSG, 'Acesso restrito');
+          openAllowlistFlow(err.message);
         }
       });
 
@@ -188,6 +209,41 @@ export const App: React.FC = () => {
       mounted = false;
     };
   }, [spotifyToken]);
+
+  // Background polling for active allowlist waitlist tickets
+  useEffect(() => {
+    if (!allowlistTicket || !isWorkerConfigured()) return;
+    const isActive =
+      allowlistTicket.status === 'queued' ||
+      allowlistTicket.status === 'processing' ||
+      allowlistTicket.status === 'removing_oldest' ||
+      allowlistTicket.status === 'adding_user';
+    if (!isActive) return;
+
+    let mounted = true;
+    const poll = () => {
+      void fetchAllowlistTicket(allowlistTicket.id)
+        .then((latest) => {
+          if (!mounted) return;
+          saveAllowlistTicket(latest);
+          setAllowlistTicket(latest);
+        })
+        .catch((err) => {
+          if (!mounted) return;
+          if (err instanceof ApiHttpError && err.status === 404) {
+            clearAllowlistTicket();
+            setAllowlistTicket(null);
+          }
+        });
+    };
+
+    const intervalMs = allowlistTicket.daemonOnline ? 5_000 : 15_000;
+    const timerId = window.setInterval(poll, intervalMs);
+    return () => {
+      mounted = false;
+      window.clearInterval(timerId);
+    };
+  }, [allowlistTicket?.id, allowlistTicket?.status, allowlistTicket?.daemonOnline]);
 
   const todayHistoryItem = useMemo(
     () =>
@@ -308,10 +364,7 @@ export const App: React.FC = () => {
         err instanceof ApiHttpError &&
         (err.status === 403 || err.code === 'SPOTIFY_NOT_ALLOWLISTED')
       ) {
-        clearSpotifyToken();
-        setSpotifyToken(null);
-        setSpotifyUserId(null);
-        triggerGateNotice(err.message || SPOTIFY_ALLOWLIST_MSG, 'Acesso restrito');
+        openAllowlistFlow(err.message);
       } else if (err instanceof ApiHttpError && err.status === 401) {
         clearSpotifyToken();
         setSpotifyToken(null);
@@ -393,10 +446,7 @@ export const App: React.FC = () => {
         if (accountId) setSpotifyUserId(accountId);
       } catch (err) {
         if (err instanceof SpotifyAllowlistError) {
-          clearSpotifyToken();
-          setSpotifyToken(null);
-          setSpotifyUserId(null);
-          triggerGateNotice(err.message, 'Acesso restrito');
+          openAllowlistFlow(err.message);
           return;
         }
       }
@@ -459,6 +509,21 @@ export const App: React.FC = () => {
 
       <FloatingToast notice={notice} onDismiss={() => setNotice(null)} />
 
+      <AllowlistModal
+        open={allowlistModalOpen}
+        ticket={allowlistTicket}
+        onClose={() => setAllowlistModalOpen(false)}
+        onTicketCreated={(ticket) => {
+          saveAllowlistTicket(ticket);
+          setAllowlistTicket(ticket);
+        }}
+        onResetTicket={handleClearAllowlistTicket}
+        onConnectSpotify={async () => {
+          handleClearAllowlistTicket();
+          await startSpotifyOAuth();
+        }}
+      />
+
       {view === 'gate' && (
         <RevealGate
           isAuthenticated={Boolean(spotifyToken)}
@@ -466,6 +531,9 @@ export const App: React.FC = () => {
           isLoading={isLoading}
           resetKey={gateResetKey}
           historyCount={history.length}
+          allowlistTicket={allowlistTicket}
+          onOpenAllowlistModal={() => setAllowlistModalOpen(true)}
+          onDismissAllowlistTicket={handleClearAllowlistTicket}
           onReveal={() => void handleGateReveal()}
           onOpenHistory={() => {
             setSelectedHistoryId(null);

@@ -1,0 +1,28 @@
+{
+  "name": "aotd-allowlist-daemon",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "start": "tsx src/index.ts",
+    "start:headed": "HEADLESS=false tsx src/index.ts",
+    "allowlist:login": "tsx src/cli-login.ts",
+    "allowlist:inspect": "tsx src/cli-inspect.ts",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "service:install": "bash scripts/install-systemd.sh",
+    "service:uninstall": "bash scripts/uninstall-systemd.sh"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "nodemailer": "^6.10.0",
+    "playwright-core": "^1.51.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.10",
+    "@types/nodemailer": "^6.4.17",
+    "tsx": "^4.19.3",
+    "typescript": "^5.7.3",
+    "vitest": "^3.0.7"
+  }
+}

@@ -1,0 +1,632 @@
+import {
+  AllowlistEntry,
+  AllowlistState,
+  AllowlistTicketStatus,
+  AllowlistTicketView,
+  DaemonHeartbeat,
+  Env,
+} from './types';
+
+export const ALLOWLIST_KV_KEY = 'allowlist:state';
+export const MAX_QUEUE_SIZE = 20;
+export const CYCLE_DURATION_MS = 5 * 60 * 1000;
+export const REMOVE_OFFSET_MS = 4 * 60 * 1000;
+export const ADD_OFFSET_MS = 4 * 60 * 1000 + 40 * 1000;
+export const FAST_TRACK_MS = 20 * 1000;
+export const REENTRY_COOLDOWN_MS = 10 * 60 * 1000;
+export const DAEMON_OFFLINE_THRESHOLD_MS = 5 * 60 * 1000;
+export const KV_HEARTBEAT_WRITE_INTERVAL_MS = 3 * 60 * 1000;
+export const WAITLIST_IP_WINDOW_MS = 60 * 60 * 1000;
+export const WAITLIST_IP_MAX_NEW = 3;
+export const MAX_RECENT_HISTORY = 50;
+
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
+let memoryState: AllowlistState | null = null;
+let lastKvHeartbeatWriteMs = 0;
+const waitlistIpHits = new Map<string, number[]>();
+
+function defaultAllowlistState(): AllowlistState {
+  return {
+    queue: [],
+    recent: [],
+    daemon: {
+      online: false,
+      lastSeenAt: null,
+    },
+  };
+}
+
+function cloneState(state: AllowlistState): AllowlistState {
+  return {
+    queue: state.queue.map((item) => ({ ...item })),
+    recent: state.recent.map((item) => ({ ...item })),
+    daemon: { ...state.daemon },
+  };
+}
+
+export function resetAllowlistStateForTests(): void {
+  memoryState = null;
+  lastKvHeartbeatWriteMs = 0;
+  waitlistIpHits.clear();
+}
+
+export async function loadAllowlistState(env: Env): Promise<AllowlistState> {
+  if (env.AOTD_STORE) {
+    try {
+      const stored = await env.AOTD_STORE.get<AllowlistState>(ALLOWLIST_KV_KEY, 'json');
+      if (stored && Array.isArray(stored.queue) && Array.isArray(stored.recent) && stored.daemon) {
+        const normalized: AllowlistState = {
+          queue: stored.queue,
+          recent: stored.recent,
+          daemon: stored.daemon,
+        };
+        memoryState = cloneState(normalized);
+        return normalized;
+      }
+    } catch {
+      // fallback to memoryState
+    }
+  }
+  return memoryState ? cloneState(memoryState) : defaultAllowlistState();
+}
+
+export async function saveAllowlistState(
+  env: Env,
+  state: AllowlistState,
+  options?: { persistKv?: boolean; nowMs?: number }
+): Promise<void> {
+  memoryState = cloneState(state);
+  const persistKv = options?.persistKv ?? true;
+  if (persistKv && env.AOTD_STORE) {
+    try {
+      await env.AOTD_STORE.put(ALLOWLIST_KV_KEY, JSON.stringify(state));
+      lastKvHeartbeatWriteMs = options?.nowMs ?? Date.now();
+    } catch {
+      // ignore KV write error
+    }
+  }
+}
+
+export function isDaemonEffectivelyOnline(daemon: DaemonHeartbeat, nowMs: number): boolean {
+  if (!daemon.online || !daemon.lastSeenAt) return false;
+  const lastSeenMs = Date.parse(daemon.lastSeenAt);
+  if (!Number.isFinite(lastSeenMs)) return false;
+  return nowMs - lastSeenMs <= DAEMON_OFFLINE_THRESHOLD_MS;
+}
+
+export interface ValidatedSubmission {
+  ok: true;
+  name: string;
+  email: string;
+}
+
+export interface InvalidSubmission {
+  ok: false;
+  error: string;
+  honeypot?: boolean;
+}
+
+export function validateAllowlistSubmission(
+  raw: unknown
+): ValidatedSubmission | InvalidSubmission {
+  if (!raw || typeof raw !== 'object') {
+    return { ok: false, error: 'Dados do formulário inválidos.' };
+  }
+  const obj = raw as Record<string, unknown>;
+  const website = typeof obj.website === 'string' ? obj.website.trim() : '';
+  if (website.length > 0) {
+    return { ok: false, error: 'Solicitação rejeitada.', honeypot: true };
+  }
+
+  const name = typeof obj.name === 'string' ? obj.name.trim().replace(/\s+/g, ' ') : '';
+  if (name.length < 2 || name.length > 80) {
+    return {
+      ok: false,
+      error: 'Informe seu nome exatamente como está no Spotify (entre 2 e 80 caracteres).',
+    };
+  }
+
+  const email = typeof obj.email === 'string' ? obj.email.trim().toLowerCase() : '';
+  if (!email || email.length > 120 || !EMAIL_REGEX.test(email)) {
+    return {
+      ok: false,
+      error: 'Informe um e-mail válido associado à sua conta do Spotify.',
+    };
+  }
+
+  return { ok: true, name, email };
+}
+
+export function computeTicketView(
+  state: AllowlistState,
+  entry: AllowlistEntry,
+  nowMs: number
+): AllowlistTicketView {
+  const queueIndex = state.queue.findIndex((item) => item.id === entry.id);
+  const position = queueIndex >= 0 ? queueIndex + 1 : 0;
+  const daemonOnline = isDaemonEffectivelyOnline(state.daemon, nowMs);
+
+  let estimatedReadyAt = entry.readyAt;
+  if (queueIndex >= 0 && daemonOnline) {
+    const head = state.queue[0];
+    let headReadyMs = head?.readyAt ? Date.parse(head.readyAt) : Number.NaN;
+    if (!Number.isFinite(headReadyMs)) {
+      const headCreatedMs = head ? Date.parse(head.createdAt) : nowMs;
+      const baseMs = Number.isFinite(headCreatedMs) ? Math.max(nowMs, headCreatedMs) : nowMs;
+      headReadyMs = baseMs + CYCLE_DURATION_MS;
+    }
+    if (queueIndex === 0) {
+      estimatedReadyAt = new Date(headReadyMs).toISOString();
+    } else {
+      const chainedMs = Math.max(nowMs, headReadyMs) + queueIndex * CYCLE_DURATION_MS;
+      estimatedReadyAt = new Date(chainedMs).toISOString();
+    }
+  }
+
+  return {
+    id: entry.id,
+    name: entry.name,
+    email: entry.email,
+    status: entry.status,
+    position,
+    queueLength: state.queue.length,
+    daemonOnline,
+    notifyByEmail: entry.notifyByEmail,
+    emailSent: entry.emailSent,
+    fastTrack: entry.fastTrack,
+    createdAt: entry.createdAt,
+    startedAt: entry.startedAt,
+    removeAt: entry.removeAt,
+    addAt: entry.addAt,
+    readyAt: entry.readyAt,
+    estimatedReadyAt,
+    completedAt: entry.completedAt,
+    errorMessage: entry.errorMessage,
+  };
+}
+
+export function markQueuedForEmailOnOffline(state: AllowlistState): boolean {
+  let changed = false;
+  for (const item of state.queue) {
+    if (!item.notifyByEmail) {
+      item.notifyByEmail = true;
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+function isWaitlistIpLimited(ip: string, nowMs: number): boolean {
+  const recentHits = (waitlistIpHits.get(ip) ?? []).filter(
+    (ts) => nowMs - ts < WAITLIST_IP_WINDOW_MS
+  );
+  waitlistIpHits.set(ip, recentHits);
+  return recentHits.length >= WAITLIST_IP_MAX_NEW;
+}
+
+function recordWaitlistIpHit(ip: string, nowMs: number): void {
+  const recentHits = (waitlistIpHits.get(ip) ?? []).filter(
+    (ts) => nowMs - ts < WAITLIST_IP_WINDOW_MS
+  );
+  recentHits.push(nowMs);
+  waitlistIpHits.set(ip, recentHits);
+}
+
+function constantTimeEqual(a: string, b: string): boolean {
+  const encoder = new TextEncoder();
+  const aBytes = encoder.encode(a);
+  const bBytes = encoder.encode(b);
+  const maxLen = Math.max(aBytes.length, bBytes.length);
+  let diff = aBytes.length ^ bBytes.length;
+  for (let i = 0; i < maxLen; i += 1) {
+    const ba = i < aBytes.length ? aBytes[i] : 0;
+    const bb = i < bBytes.length ? bBytes[i] : 0;
+    diff |= ba ^ bb;
+  }
+  return diff === 0;
+}
+
+function extractBearer(request: Request): string | null {
+  const auth = request.headers.get('Authorization') ?? '';
+  const match = /^Bearer\s+(.+)$/i.exec(auth.trim());
+  return match?.[1]?.trim() || null;
+}
+
+function jsonResp(
+  body: unknown,
+  status: number,
+  corsHeaders: Record<string, string>
+): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      ...corsHeaders,
+    },
+  });
+}
+
+function verifyDaemonAuth(
+  request: Request,
+  env: Env,
+  cors: Record<string, string>
+): Response | null {
+  const expected = env.ALLOWLIST_ADMIN_TOKEN?.trim();
+  if (!expected) {
+    return jsonResp(
+      { error: 'ALLOWLIST_ADMIN_TOKEN não configurado no Worker.' },
+      503,
+      cors
+    );
+  }
+  const provided = extractBearer(request);
+  if (!provided || !constantTimeEqual(provided, expected)) {
+    return jsonResp({ error: 'Token de automação inválido ou ausente.' }, 401, cors);
+  }
+  return null;
+}
+
+const VALID_PROGRESS_STATUSES = new Set<AllowlistTicketStatus>([
+  'queued',
+  'processing',
+  'removing_oldest',
+  'adding_user',
+  'ready',
+  'failed',
+]);
+
+export async function handleAllowlistRoute(
+  request: Request,
+  env: Env,
+  cors: Record<string, string>,
+  clientIp: string,
+  originAllowed: boolean
+): Promise<Response | null> {
+  const url = new URL(request.url);
+  const path = url.pathname;
+  if (!path.startsWith('/api/allowlist/')) {
+    return null;
+  }
+
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  // Daemon-authenticated routes (exempt from public origin & IP rate limits)
+  if (path.startsWith('/api/allowlist/daemon/')) {
+    const authErr = verifyDaemonAuth(request, env, cors);
+    if (authErr) return authErr;
+
+    if (request.method === 'GET' && path === '/api/allowlist/daemon/poll') {
+      const state = await loadAllowlistState(env);
+      return jsonResp(
+        {
+          hasPending: state.queue.length > 0,
+          activeEntry: state.queue[0] ?? null,
+          queueLength: state.queue.length,
+          daemon: state.daemon,
+        },
+        200,
+        cors
+      );
+    }
+
+    if (request.method === 'POST' && path === '/api/allowlist/daemon/heartbeat') {
+      let body: { online?: boolean; reason?: string; allowlistCount?: number };
+      try {
+        body = (await request.json()) as {
+          online?: boolean;
+          reason?: string;
+          allowlistCount?: number;
+        };
+      } catch {
+        return jsonResp({ error: 'Corpo JSON inválido.' }, 400, cors);
+      }
+      if (typeof body.online !== 'boolean') {
+        return jsonResp({ error: 'Campo online (boolean) é obrigatório.' }, 400, cors);
+      }
+
+      const state = await loadAllowlistState(env);
+      const wasEffectivelyOnline = isDaemonEffectivelyOnline(state.daemon, nowMs);
+      const prevOnline = state.daemon.online;
+      const prevReason = state.daemon.reason;
+      const prevCount = state.daemon.allowlistCount;
+
+      const nextCount =
+        typeof body.allowlistCount === 'number' && Number.isFinite(body.allowlistCount)
+          ? body.allowlistCount
+          : prevCount;
+      const nextReason =
+        typeof body.reason === 'string' && body.reason.trim()
+          ? body.reason.trim()
+          : undefined;
+
+      state.daemon = {
+        online: body.online,
+        lastSeenAt: nowIso,
+        reason: nextReason,
+        allowlistCount: nextCount,
+      };
+
+      let markedEmailChanged = false;
+      if (!body.online || (!wasEffectivelyOnline && body.online)) {
+        markedEmailChanged = markQueuedForEmailOnOffline(state);
+      }
+
+      const stateTransitioned =
+        prevOnline !== body.online ||
+        prevReason !== nextReason ||
+        prevCount !== nextCount ||
+        markedEmailChanged;
+
+      const writeIntervalElapsed =
+        nowMs - lastKvHeartbeatWriteMs >= KV_HEARTBEAT_WRITE_INTERVAL_MS;
+
+      await saveAllowlistState(env, state, {
+        persistKv: stateTransitioned || writeIntervalElapsed,
+        nowMs,
+      });
+
+      return jsonResp(
+        {
+          ok: true,
+          queueLength: state.queue.length,
+          hasPending: state.queue.length > 0,
+        },
+        200,
+        cors
+      );
+    }
+
+    if (request.method === 'POST' && path === '/api/allowlist/daemon/claim') {
+      let body: { allowlistCount?: number } = {};
+      try {
+        const text = await request.text();
+        if (text.trim()) {
+          body = JSON.parse(text) as { allowlistCount?: number };
+        }
+      } catch {
+        return jsonResp({ error: 'Corpo JSON inválido.' }, 400, cors);
+      }
+
+      const state = await loadAllowlistState(env);
+      const head = state.queue[0];
+      if (!head) {
+        return jsonResp({ entry: null }, 200, cors);
+      }
+
+      const wasEffectivelyOnline = isDaemonEffectivelyOnline(state.daemon, nowMs);
+
+      if (head.status !== 'queued') {
+        head.notifyByEmail = true;
+        await saveAllowlistState(env, state, { persistKv: true, nowMs });
+        return jsonResp({ entry: head }, 200, cors);
+      }
+
+      const createdMs = Date.parse(head.createdAt);
+      const waitedTooLong =
+        Number.isFinite(createdMs) && nowMs - createdMs > CYCLE_DURATION_MS;
+      if (!wasEffectivelyOnline || waitedTooLong) {
+        head.notifyByEmail = true;
+      }
+
+      const effectiveCount =
+        typeof body.allowlistCount === 'number' && Number.isFinite(body.allowlistCount)
+          ? body.allowlistCount
+          : state.daemon.allowlistCount ?? 5;
+
+      const fastTrack = effectiveCount < 5;
+      head.status = 'processing';
+      head.startedAt = nowIso;
+      head.fastTrack = fastTrack;
+
+      if (fastTrack) {
+        head.readyAt = new Date(nowMs + FAST_TRACK_MS).toISOString();
+        delete head.removeAt;
+        delete head.addAt;
+      } else {
+        head.removeAt = new Date(nowMs + REMOVE_OFFSET_MS).toISOString();
+        head.addAt = new Date(nowMs + ADD_OFFSET_MS).toISOString();
+        head.readyAt = new Date(nowMs + CYCLE_DURATION_MS).toISOString();
+      }
+
+      await saveAllowlistState(env, state, { persistKv: true, nowMs });
+      return jsonResp({ entry: head }, 200, cors);
+    }
+
+    if (request.method === 'POST' && path === '/api/allowlist/daemon/progress') {
+      let body: {
+        id?: string;
+        status?: AllowlistTicketStatus;
+        fastTrack?: boolean;
+        allowlistCount?: number;
+        removeAt?: string;
+        addAt?: string;
+        readyAt?: string;
+        errorMessage?: string;
+        emailSent?: boolean;
+      };
+      try {
+        body = (await request.json()) as typeof body;
+      } catch {
+        return jsonResp({ error: 'Corpo JSON inválido.' }, 400, cors);
+      }
+
+      if (!body.id || !body.status || !VALID_PROGRESS_STATUSES.has(body.status)) {
+        return jsonResp({ error: 'Parâmetros id e status válidos são obrigatórios.' }, 400, cors);
+      }
+
+      const state = await loadAllowlistState(env);
+      const idx = state.queue.findIndex((item) => item.id === body.id);
+      if (idx === -1) {
+        return jsonResp({ error: 'Entrada não encontrada na fila ativa.' }, 404, cors);
+      }
+
+      const entry = state.queue[idx];
+      entry.status = body.status;
+      if (typeof body.fastTrack === 'boolean') entry.fastTrack = body.fastTrack;
+      if (typeof body.removeAt === 'string') entry.removeAt = body.removeAt;
+      if (typeof body.addAt === 'string') entry.addAt = body.addAt;
+      if (typeof body.readyAt === 'string') entry.readyAt = body.readyAt;
+      if (typeof body.errorMessage === 'string') entry.errorMessage = body.errorMessage;
+      if (typeof body.emailSent === 'boolean') entry.emailSent = body.emailSent;
+
+      if (typeof body.allowlistCount === 'number' && Number.isFinite(body.allowlistCount)) {
+        state.daemon.allowlistCount = body.allowlistCount;
+      }
+
+      if (body.status === 'ready' || body.status === 'failed') {
+        entry.completedAt = nowIso;
+        state.queue.splice(idx, 1);
+        state.recent = [entry, ...state.recent.filter((r) => r.id !== entry.id)].slice(
+          0,
+          MAX_RECENT_HISTORY
+        );
+      }
+
+      await saveAllowlistState(env, state, { persistKv: true, nowMs });
+      return jsonResp({ ok: true, entry }, 200, cors);
+    }
+
+    return jsonResp({ error: 'Rota de automação não encontrada.' }, 404, cors);
+  }
+
+  // Public routes require allowed origin
+  if (!originAllowed) {
+    return jsonResp({ error: 'Origem não autorizada.' }, 403, cors);
+  }
+
+  if (request.method === 'GET' && path === '/api/allowlist/status') {
+    const state = await loadAllowlistState(env);
+    return jsonResp(
+      {
+        daemonOnline: isDaemonEffectivelyOnline(state.daemon, nowMs),
+        queueLength: state.queue.length,
+        maxQueueSize: MAX_QUEUE_SIZE,
+        allowlistCount: state.daemon.allowlistCount ?? null,
+      },
+      200,
+      cors
+    );
+  }
+
+  if (request.method === 'POST' && path === '/api/allowlist/request') {
+    let raw: unknown;
+    try {
+      raw = await request.json();
+    } catch {
+      return jsonResp({ error: 'Corpo JSON inválido.' }, 400, cors);
+    }
+
+    const validation = validateAllowlistSubmission(raw);
+    if (!validation.ok) {
+      return jsonResp({ error: validation.error }, 400, cors);
+    }
+
+    const state = await loadAllowlistState(env);
+
+    // Deduplicate active queue entries by normalized email
+    const existing = state.queue.find((item) => item.email === validation.email);
+    if (existing) {
+      return jsonResp(
+        {
+          deduplicated: true,
+          ticket: computeTicketView(state, existing, nowMs),
+        },
+        200,
+        cors
+      );
+    }
+
+    // Per-IP submission limit (only counts new entries)
+    if (isWaitlistIpLimited(clientIp, nowMs)) {
+      return jsonResp(
+        {
+          code: 'WAITLIST_RATE_LIMIT',
+          error: 'Muitas solicitações enviadas deste endereço. Aguarde antes de tentar novamente.',
+        },
+        429,
+        cors
+      );
+    }
+
+    // 10-minute cooldown after a completed 'ready' entry for the same email
+    const recentReady = state.recent.find(
+      (item) => item.email === validation.email && item.status === 'ready' && item.completedAt
+    );
+    if (recentReady?.completedAt) {
+      const completedMs = Date.parse(recentReady.completedAt);
+      if (Number.isFinite(completedMs) && nowMs - completedMs < REENTRY_COOLDOWN_MS) {
+        const remainingMin = Math.max(
+          1,
+          Math.ceil((REENTRY_COOLDOWN_MS - (nowMs - completedMs)) / 60_000)
+        );
+        return jsonResp(
+          {
+            code: 'WAITLIST_COOLDOWN',
+            error: `Esta conta foi liberada recentemente. Se você já perdeu a vaga, aguarde ${remainingMin} min antes de solicitar novamente.`,
+          },
+          429,
+          cors
+        );
+      }
+    }
+
+    if (state.queue.length >= MAX_QUEUE_SIZE) {
+      return jsonResp(
+        {
+          code: 'WAITLIST_FULL',
+          error: 'A lista de espera atingiu o limite máximo no momento. Tente novamente em alguns minutos.',
+        },
+        503,
+        cors
+      );
+    }
+
+    const daemonOnline = isDaemonEffectivelyOnline(state.daemon, nowMs);
+    const entry: AllowlistEntry = {
+      id: crypto.randomUUID(),
+      name: validation.name,
+      email: validation.email,
+      createdAt: nowIso,
+      status: 'queued',
+      notifyByEmail: !daemonOnline,
+      emailSent: false,
+      fastTrack: false,
+    };
+
+    state.queue.push(entry);
+    recordWaitlistIpHit(clientIp, nowMs);
+    await saveAllowlistState(env, state, { persistKv: true, nowMs });
+
+    return jsonResp(
+      {
+        deduplicated: false,
+        ticket: computeTicketView(state, entry, nowMs),
+      },
+      201,
+      cors
+    );
+  }
+
+  if (request.method === 'GET' && path.startsWith('/api/allowlist/ticket/')) {
+    const rawId = path.slice('/api/allowlist/ticket/'.length);
+    const id = decodeURIComponent(rawId).trim();
+    if (!id) {
+      return jsonResp({ error: 'ID do ticket inválido.' }, 400, cors);
+    }
+
+    const state = await loadAllowlistState(env);
+    const entry =
+      state.queue.find((item) => item.id === id) ??
+      state.recent.find((item) => item.id === id);
+
+    if (!entry) {
+      return jsonResp({ error: 'Solicitação não encontrada na lista de espera.' }, 404, cors);
+    }
+
+    return jsonResp({ ticket: computeTicketView(state, entry, nowMs) }, 200, cors);
+  }
+
+  return jsonResp({ error: 'Rota não encontrada.' }, 404, cors);
+}

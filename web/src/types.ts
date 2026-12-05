@@ -77,3 +77,39 @@ export interface DailyRecommendation {
   mainAlbum: RecommendedAlbum;
   alternatives: AlternativeAlbum[];
 }
+
+export type AllowlistTicketStatus =
+  | 'queued'
+  | 'processing'
+  | 'removing_oldest'
+  | 'adding_user'
+  | 'ready'
+  | 'failed';
+
+export interface AllowlistTicketView {
+  id: string;
+  name: string;
+  email: string;
+  status: AllowlistTicketStatus;
+  position: number;
+  queueLength: number;
+  daemonOnline: boolean;
+  notifyByEmail: boolean;
+  emailSent: boolean;
+  fastTrack: boolean;
+  createdAt: string;
+  startedAt?: string;
+  removeAt?: string;
+  addAt?: string;
+  readyAt?: string;
+  estimatedReadyAt?: string;
+  completedAt?: string;
+  errorMessage?: string;
+}
+
+export interface AllowlistServiceStatus {
+  daemonOnline: boolean;
+  queueLength: number;
+  maxQueueSize: number;
+  allowlistCount: number | null;
+}
