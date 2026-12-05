@@ -485,4 +485,89 @@ describe('allowlist waitlist worker routes', () => {
     );
     expect(reentryRes.status).toBe(201);
   });
+
+  it('estimates fastTrack immediately for free slots (< 5) and anchors full-slot countdown to createdAt across poll & claim', async () => {
+    const { kv } = createTrackedKv();
+    const env = makeEnv(kv);
+
+    // Case A: daemon reports allowlistCount = 3 (free slot available)
+    await handleRequest(
+      makeReq('/api/allowlist/daemon/heartbeat', {
+        method: 'POST',
+        token: 'secret-admin-token',
+        body: { online: true, allowlistCount: 3 },
+      }),
+      env
+    );
+
+    const freeReq = await handleRequest(
+      makeReq('/api/allowlist/request', {
+        method: 'POST',
+        ip: '4.4.4.1',
+        body: { name: 'Free Slot User', email: 'free@example.com' },
+      }),
+      env
+    );
+    expect(freeReq.status).toBe(201);
+    const freeBody = (await freeReq.json()) as { ticket: any };
+    expect(freeBody.ticket.fastTrack).toBe(true);
+    expect(freeBody.ticket.serverNow).toBe('2026-12-05T12:00:00.000Z');
+    expect(
+      Date.parse(freeBody.ticket.estimatedReadyAt) - Date.parse(freeBody.ticket.createdAt)
+    ).toBe(FAST_TRACK_MS);
+
+    // Clear queue via claim+ready
+    await handleRequest(
+      makeReq('/api/allowlist/daemon/claim', {
+        method: 'POST',
+        token: 'secret-admin-token',
+        body: { allowlistCount: 3 },
+      }),
+      env
+    );
+    await handleRequest(
+      makeReq('/api/allowlist/daemon/progress', {
+        method: 'POST',
+        token: 'secret-admin-token',
+        body: { id: freeBody.ticket.id, status: 'ready', allowlistCount: 5 },
+      }),
+      env
+    );
+
+    // Case B: allowlist full (5/5); poll 5s later before claim must NOT push estimatedReadyAt forward,
+    // and claim 8s after creation anchors readyAt to createdAt + 5m so timer stays monotonic
+    const fullReq = await handleRequest(
+      makeReq('/api/allowlist/request', {
+        method: 'POST',
+        ip: '4.4.4.2',
+        body: { name: 'Full Slot User', email: 'full@example.com' },
+      }),
+      env
+    );
+    const fullTicket = ((await fullReq.json()) as { ticket: any }).ticket;
+    expect(fullTicket.fastTrack).toBe(false);
+    const initialEtaMs = Date.parse(fullTicket.estimatedReadyAt);
+    expect(initialEtaMs - Date.parse(fullTicket.createdAt)).toBe(CYCLE_DURATION_MS);
+
+    vi.advanceTimersByTime(5_000);
+    const pollTicketRes = await handleRequest(
+      makeReq(`/api/allowlist/ticket/${fullTicket.id}`, { ip: '4.4.4.2' }),
+      env
+    );
+    const polledTicket = ((await pollTicketRes.json()) as { ticket: any }).ticket;
+    expect(Date.parse(polledTicket.estimatedReadyAt)).toBe(initialEtaMs);
+    expect(polledTicket.serverNow).toBe('2026-12-05T12:00:05.000Z');
+
+    vi.advanceTimersByTime(3_000);
+    const claimRes = await handleRequest(
+      makeReq('/api/allowlist/daemon/claim', {
+        method: 'POST',
+        token: 'secret-admin-token',
+        body: { allowlistCount: 5 },
+      }),
+      env
+    );
+    const claimed = ((await claimRes.json()) as { entry: any }).entry;
+    expect(Date.parse(claimed.readyAt)).toBe(initialEtaMs);
+  });
 });

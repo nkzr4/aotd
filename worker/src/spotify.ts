@@ -158,6 +158,7 @@ export async function spotifyGet<T>(
 
   const res = await fetch(url.toString(), {
     headers: { Authorization: `Bearer ${token}` },
+    signal: AbortSignal.timeout(10_000),
   });
 
   if (res.status === 401) {
@@ -177,6 +178,7 @@ export async function spotifyGet<T>(
     await new Promise((r) => setTimeout(r, Math.min(3000, Math.max(500, retryAfter * 1000))));
     const retry = await fetch(url.toString(), {
       headers: { Authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(10_000),
     });
     if (retry.status === 401) {
       throw new SpotifyAuthHttpError(

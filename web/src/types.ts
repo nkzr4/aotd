@@ -103,6 +103,7 @@ export interface AllowlistTicketView {
   addAt?: string;
   readyAt?: string;
   estimatedReadyAt?: string;
+  serverNow?: string;
   completedAt?: string;
   errorMessage?: string;
 }

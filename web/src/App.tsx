@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AllowlistModal } from './components/AllowlistModal';
 import { FloatingNotice, FloatingToast } from './components/FloatingToast';
 import { HistoryModal } from './components/HistoryModal';
@@ -21,11 +21,11 @@ import {
   clearSpotifyToken,
   consumeSpotifyOAuthCallback,
   fetchAndStoreSpotifyUserId,
+  getRedirectUri,
   getStoredSpotifyToken,
   getStoredSpotifyUserId,
   SPOTIFY_ALLOWLIST_MSG,
   SpotifyAllowlistError,
-  startSpotifyOAuth,
 } from './services/spotifyOAuth';
 import {
   clearAllowlistTicket,
@@ -37,6 +37,7 @@ import {
   loadCachedDailyRecommendation,
   loadHistory,
   markDailyQuotaUsed,
+  resetAllLocalAppState,
   saveAllowlistTicket,
   saveCachedDailyRecommendation,
   saveHistoryList,
@@ -108,6 +109,41 @@ export const App: React.FC = () => {
   const [allowlistTicket, setAllowlistTicket] = useState<AllowlistTicketView | null>(() =>
     loadAllowlistTicket()
   );
+  const recommendAbortRef = useRef<AbortController | null>(null);
+  const isGeneratingRef = useRef(false);
+  const loaderTimeoutRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted && !isGeneratingRef.current) {
+        setIsLoading(false);
+        setGateResetKey((k) => k + 1);
+      }
+    };
+    window.addEventListener('pageshow', onPageShow);
+    return () => {
+      window.removeEventListener('pageshow', onPageShow);
+      if (loaderTimeoutRef.current !== null) {
+        window.clearTimeout(loaderTimeoutRef.current);
+      }
+      recommendAbortRef.current?.abort();
+    };
+  }, []);
+
+  const handleCancelLoading = () => {
+    if (loaderTimeoutRef.current !== null) {
+      window.clearTimeout(loaderTimeoutRef.current);
+      loaderTimeoutRef.current = null;
+    }
+    if (recommendAbortRef.current) {
+      recommendAbortRef.current.abort();
+      recommendAbortRef.current = null;
+    }
+    isGeneratingRef.current = false;
+    setIsLoading(false);
+    setGateResetKey((k) => k + 1);
+    setView('gate');
+  };
 
   const triggerGateNotice = (message: string, tag = 'Atenção') => {
     setNotice({ tag, message });
@@ -132,12 +168,27 @@ export const App: React.FC = () => {
     setAllowlistTicket(null);
   };
 
+  const handleCompleteAllowlistAndReload = () => {
+    resetAllLocalAppState();
+    clearSpotifyToken();
+    window.history.replaceState({}, document.title, getRedirectUri());
+    window.location.reload();
+  };
+
   useEffect(() => {
     let mounted = true;
     consumeSpotifyOAuthCallback()
       .then((res) => {
         if (!mounted) return;
         if (res) {
+          if (
+            res.userId &&
+            history.some((item) => item.spotifyUserId && item.spotifyUserId !== res.userId)
+          ) {
+            setHistory([]);
+            setActiveRecId(null);
+            setSelectedHistoryId(null);
+          }
           setSpotifyToken(res.accessToken);
           if (res.userId) setSpotifyUserId(res.userId);
           setNotice(null);
@@ -227,6 +278,9 @@ export const App: React.FC = () => {
           if (!mounted) return;
           saveAllowlistTicket(latest);
           setAllowlistTicket(latest);
+          if (latest.status === 'ready') {
+            setAllowlistModalOpen(true);
+          }
         })
         .catch((err) => {
           if (!mounted) return;
@@ -237,6 +291,7 @@ export const App: React.FC = () => {
         });
     };
 
+    poll();
     const intervalMs = allowlistTicket.daemonOnline ? 5_000 : 15_000;
     const timerId = window.setInterval(poll, intervalMs);
     return () => {
@@ -312,8 +367,12 @@ export const App: React.FC = () => {
   };
 
   const openRecommendationWithLoader = (rec: DailyRecommendation) => {
+    if (loaderTimeoutRef.current !== null) {
+      window.clearTimeout(loaderTimeoutRef.current);
+    }
     setIsLoading(true);
-    window.setTimeout(() => {
+    loaderTimeoutRef.current = window.setTimeout(() => {
+      loaderTimeoutRef.current = null;
       setActiveRecId(rec.id);
       setIsLoading(false);
       setView('detail');
@@ -334,20 +393,26 @@ export const App: React.FC = () => {
       triggerGateNotice(SERVICE_UNAVAILABLE_MSG, 'Serviço indisponível');
       return;
     }
-    if (isLoading) return;
+    if (isLoading || isGeneratingRef.current) return;
 
+    const controller = new AbortController();
+    recommendAbortRef.current = controller;
+    isGeneratingRef.current = true;
     setNotice(null);
     setView('gate');
     setIsLoading(true);
 
     try {
       const { excludedAlbumIds, excludedAlbumKeys } = buildHistoryExclusionArgs();
-      const rec = await requestRecommendationViaApi({
-        source: 'spotify_oauth',
-        spotifyAccessToken: token,
-        excludedAlbumIds,
-        excludedAlbumKeys,
-      });
+      const rec = await requestRecommendationViaApi(
+        {
+          source: 'spotify_oauth',
+          spotifyAccessToken: token,
+          excludedAlbumIds,
+          excludedAlbumKeys,
+        },
+        controller.signal
+      );
 
       const accountKey = rec.spotifyUserId ?? resolvedUserId;
       if (rec.spotifyUserId) setSpotifyUserId(rec.spotifyUserId);
@@ -360,6 +425,11 @@ export const App: React.FC = () => {
       setView('detail');
       window.scrollTo(0, 0);
     } catch (err) {
+      if ((err as { name?: string })?.name === 'AbortError') {
+        setView('gate');
+        setGateResetKey((k) => k + 1);
+        return;
+      }
       if (
         err instanceof ApiHttpError &&
         (err.status === 403 || err.code === 'SPOTIFY_NOT_ALLOWLISTED')
@@ -389,82 +459,94 @@ export const App: React.FC = () => {
       }
       setView('gate');
     } finally {
+      if (recommendAbortRef.current === controller) {
+        recommendAbortRef.current = null;
+      }
+      isGeneratingRef.current = false;
       setIsLoading(false);
     }
   };
 
   const handleGateReveal = async () => {
-    const currentTodayIso = getLocalDateIso();
-    if (currentTodayIso !== todayIso) {
-      setTodayIso(currentTodayIso);
-    }
+    try {
+      const currentTodayIso = getLocalDateIso();
+      if (currentTodayIso !== todayIso) {
+        setTodayIso(currentTodayIso);
+      }
 
-    const activeTodayHistoryItem =
-      history.find(
-        (item) =>
-          item.date === currentTodayIso &&
-          (!spotifyUserId || !item.spotifyUserId || item.spotifyUserId === spotifyUserId)
-      ) ?? null;
+      const activeTodayHistoryItem =
+        history.find(
+          (item) =>
+            item.date === currentTodayIso &&
+            (!spotifyUserId || !item.spotifyUserId || item.spotifyUserId === spotifyUserId)
+        ) ?? null;
 
-    const activeTodayCachedItem =
-      activeTodayHistoryItem ??
-      (spotifyUserId
-        ? loadCachedDailyRecommendation(spotifyUserId, currentTodayIso)
-        : loadCachedDailyRecommendation('spotify-default', currentTodayIso) ??
-          loadAnyCachedDailyRecommendation(currentTodayIso));
+      const activeTodayCachedItem =
+        activeTodayHistoryItem ??
+        (spotifyUserId
+          ? loadCachedDailyRecommendation(spotifyUserId, currentTodayIso)
+          : loadCachedDailyRecommendation('spotify-default', currentTodayIso) ??
+            loadAnyCachedDailyRecommendation(currentTodayIso));
 
-    // 1. Reuse today's locally saved or cached recommendation without needing an active allowlist/API call
-    if (activeTodayHistoryItem) {
-      const cacheKey =
-        activeTodayHistoryItem.spotifyUserId ?? spotifyUserId ?? 'spotify-default';
-      markDailyQuotaUsed(cacheKey, currentTodayIso);
-      saveCachedDailyRecommendation(cacheKey, activeTodayHistoryItem);
-      openRecommendationWithLoader(activeTodayHistoryItem);
-      return;
-    }
+      // 1. Reuse today's locally saved or cached recommendation without needing an active allowlist/API call
+      if (activeTodayHistoryItem) {
+        const cacheKey =
+          activeTodayHistoryItem.spotifyUserId ?? spotifyUserId ?? 'spotify-default';
+        markDailyQuotaUsed(cacheKey, currentTodayIso);
+        saveCachedDailyRecommendation(cacheKey, activeTodayHistoryItem);
+        openRecommendationWithLoader(activeTodayHistoryItem);
+        return;
+      }
 
-    if (activeTodayCachedItem) {
-      const cacheKey = activeTodayCachedItem.spotifyUserId ?? spotifyUserId ?? 'spotify-default';
-      markDailyQuotaUsed(cacheKey, currentTodayIso);
-      const restored = saveRecommendation(activeTodayCachedItem);
-      setHistory(restored);
-      openRecommendationWithLoader(activeTodayCachedItem);
-      return;
-    }
+      if (activeTodayCachedItem) {
+        const cacheKey = activeTodayCachedItem.spotifyUserId ?? spotifyUserId ?? 'spotify-default';
+        markDailyQuotaUsed(cacheKey, currentTodayIso);
+        const restored = saveRecommendation(activeTodayCachedItem);
+        setHistory(restored);
+        openRecommendationWithLoader(activeTodayCachedItem);
+        return;
+      }
 
-    // 2. Otherwise require live Spotify OAuth + Worker curation
-    const token = spotifyToken ?? getStoredSpotifyToken();
-    if (!token) {
-      triggerGateNotice('Conecte sua conta do Spotify para gerar sua recomendação.');
-      return;
-    }
+      // 2. Otherwise require live Spotify OAuth + Worker curation
+      const token = spotifyToken ?? getStoredSpotifyToken();
+      if (!token) {
+        triggerGateNotice('Conecte sua conta do Spotify para gerar sua recomendação.');
+        return;
+      }
 
-    let accountId = spotifyUserId ?? getStoredSpotifyUserId();
-    if (!accountId) {
-      try {
-        accountId = await fetchAndStoreSpotifyUserId(token);
-        if (accountId) setSpotifyUserId(accountId);
-      } catch (err) {
-        if (err instanceof SpotifyAllowlistError) {
-          openAllowlistFlow(err.message);
-          return;
+      let accountId = spotifyUserId ?? getStoredSpotifyUserId();
+      if (!accountId) {
+        try {
+          accountId = await fetchAndStoreSpotifyUserId(token);
+          if (accountId) setSpotifyUserId(accountId);
+        } catch (err) {
+          if (err instanceof SpotifyAllowlistError) {
+            openAllowlistFlow(err.message);
+            return;
+          }
         }
       }
-    }
-    const quotaAccount = accountId ?? 'spotify-default';
+      const quotaAccount = accountId ?? 'spotify-default';
 
-    if (hasUsedDailyQuota(quotaAccount, currentTodayIso)) {
-      triggerGateNotice(DAILY_LIMIT_MSG, 'Limite diário');
-      return;
-    }
+      if (hasUsedDailyQuota(quotaAccount, currentTodayIso)) {
+        triggerGateNotice(DAILY_LIMIT_MSG, 'Limite diário');
+        return;
+      }
 
-    const serviceStatus = await checkGeminiServiceStatus();
-    if (!serviceStatus.available) {
-      triggerGateNotice(SERVICE_UNAVAILABLE_MSG, 'Serviço indisponível');
-      return;
-    }
+      const serviceStatus = await checkGeminiServiceStatus();
+      if (!serviceStatus.available) {
+        triggerGateNotice(SERVICE_UNAVAILABLE_MSG, 'Serviço indisponível');
+        return;
+      }
 
-    void runGeneration(quotaAccount, currentTodayIso);
+      void runGeneration(quotaAccount, currentTodayIso);
+    } catch (err) {
+      triggerGateNotice(
+        err instanceof Error
+          ? err.message
+          : 'Não foi possível iniciar a recomendação agora. Tente novamente.'
+      );
+    }
   };
 
   const handleDeleteHistoryItem = (id: string) => {
@@ -518,22 +600,21 @@ export const App: React.FC = () => {
           setAllowlistTicket(ticket);
         }}
         onResetTicket={handleClearAllowlistTicket}
-        onConnectSpotify={async () => {
-          handleClearAllowlistTicket();
-          await startSpotifyOAuth();
-        }}
+        onCompleteAndReload={handleCompleteAllowlistAndReload}
       />
 
-      {view === 'gate' && (
+      {(view === 'gate' || (view === 'detail' && !activeRecommendation)) && (
         <RevealGate
           isAuthenticated={Boolean(spotifyToken)}
           hasTodayCached={hasTodayLocal}
           isLoading={isLoading}
           resetKey={gateResetKey}
           historyCount={history.length}
+          hideGateContent={allowlistModalOpen}
           allowlistTicket={allowlistTicket}
           onOpenAllowlistModal={() => setAllowlistModalOpen(true)}
           onDismissAllowlistTicket={handleClearAllowlistTicket}
+          onCancelLoading={handleCancelLoading}
           onReveal={() => void handleGateReveal()}
           onOpenHistory={() => {
             setSelectedHistoryId(null);

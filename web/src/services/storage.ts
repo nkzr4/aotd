@@ -188,3 +188,14 @@ export function clearAllowlistTicket(): void {
     // ignore
   }
 }
+
+export function resetAllLocalAppState(): void {
+  try {
+    localStorage.removeItem(HISTORY_KEY);
+    localStorage.removeItem(DAILY_QUOTA_KEY);
+    localStorage.removeItem(DAILY_CACHE_KEY);
+    localStorage.removeItem(ALLOWLIST_TICKET_KEY);
+  } catch {
+    // ignore
+  }
+}

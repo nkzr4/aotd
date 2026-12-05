@@ -84,6 +84,7 @@ export async function startSpotifyOAuth(): Promise<void> {
     state,
     code_challenge_method: 'S256',
     code_challenge: challenge,
+    show_dialog: 'true',
   });
 
   window.location.assign(`${SPOTIFY_AUTH_URL}?${params.toString()}`);
@@ -120,11 +121,38 @@ export function getStoredSpotifyDisplayName(): string | null {
   }
 }
 
+async function fetchSpotifyWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number
+): Promise<Response> {
+  const controller = new AbortController();
+  let timedOut = false;
+  const timerId = window.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } catch (err) {
+    if (timedOut) {
+      throw new Error('A conexão com o Spotify expirou. Tente novamente.');
+    }
+    throw err;
+  } finally {
+    window.clearTimeout(timerId);
+  }
+}
+
 export async function fetchAndStoreSpotifyUserId(accessToken: string): Promise<string | null> {
   try {
-    const res = await fetch('https://api.spotify.com/v1/me', {
-      headers: { Authorization: `Bearer ${accessToken}` },
-    });
+    const res = await fetchSpotifyWithTimeout(
+      'https://api.spotify.com/v1/me',
+      {
+        headers: { Authorization: `Bearer ${accessToken}` },
+      },
+      10_000
+    );
     if (res.status === 403) {
       clearSpotifyToken();
       throw new SpotifyAllowlistError(SPOTIFY_ALLOWLIST_MSG);
@@ -153,6 +181,8 @@ export function clearSpotifyToken(): void {
     sessionStorage.removeItem(TOKEN_KEY);
     sessionStorage.removeItem(USER_ID_KEY);
     sessionStorage.removeItem(USER_NAME_KEY);
+    sessionStorage.removeItem(VERIFIER_KEY);
+    sessionStorage.removeItem(STATE_KEY);
   } catch {
     // ignore
   }
@@ -204,11 +234,15 @@ export async function consumeSpotifyOAuthCallback(): Promise<{
     code_verifier: verifier,
   });
 
-  const res = await fetch(SPOTIFY_TOKEN_URL, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: body.toString(),
-  });
+  const res = await fetchSpotifyWithTimeout(
+    SPOTIFY_TOKEN_URL,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: body.toString(),
+    },
+    15_000
+  );
 
   if (!res.ok) {
     const errText = await res.text().catch(() => '');

@@ -11,7 +11,7 @@ interface AllowlistModalProps {
   onClose: () => void;
   onTicketCreated: (ticket: AllowlistTicketView) => void;
   onResetTicket: () => void;
-  onConnectSpotify: () => Promise<void>;
+  onCompleteAndReload: () => void;
 }
 
 const SPOTIFY_ICON = (
@@ -20,19 +20,37 @@ const SPOTIFY_ICON = (
   </svg>
 );
 
-export function formatCountdownMmSs(targetIso: string | undefined, nowMs: number): string {
+export function formatCountdownMmSs(
+  targetIso: string | undefined,
+  nowMs: number,
+  clockOffsetMs = 0,
+  maxSeconds?: number
+): string {
   if (!targetIso) return '05:00';
   const targetMs = Date.parse(targetIso);
   if (!Number.isFinite(targetMs)) return '05:00';
-  const remainingSec = Math.max(0, Math.ceil((targetMs - nowMs) / 1000));
+  const adjustedNowMs = nowMs + clockOffsetMs;
+  let remainingSec = Math.max(0, Math.ceil((targetMs - adjustedNowMs) / 1000));
+  if (typeof maxSeconds === 'number' && Number.isFinite(maxSeconds)) {
+    remainingSec = Math.min(Math.max(0, Math.trunc(maxSeconds)), remainingSec);
+  }
   const mins = Math.floor(remainingSec / 60);
   const secs = remainingSec % 60;
   return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
 }
 
+export function getTicketCountdownMaxSeconds(ticket: AllowlistTicketView): number | undefined {
+  if (ticket.fastTrack && ticket.position <= 1) return 20;
+  if (!ticket.fastTrack && ticket.position === 1) return 300;
+  return undefined;
+}
+
 function getStageLabel(ticket: AllowlistTicketView): string {
   switch (ticket.status) {
     case 'queued':
+      if (ticket.fastTrack && ticket.position <= 1) {
+        return 'Vaga disponível! Iniciando inclusão da sua conta...';
+      }
       return ticket.position > 1
         ? `Aguardando ${ticket.position - 1} ${ticket.position - 1 === 1 ? 'pessoa' : 'pessoas'} à frente na fila.`
         : 'Na fila para iniciar a liberação automática.';
@@ -57,7 +75,7 @@ export const AllowlistModal: React.FC<AllowlistModalProps> = ({
   onClose,
   onTicketCreated,
   onResetTicket,
-  onConnectSpotify,
+  onCompleteAndReload,
 }) => {
   const [exiting, setExiting] = useState(false);
   const [name, setName] = useState('');
@@ -68,7 +86,19 @@ export const AllowlistModal: React.FC<AllowlistModalProps> = ({
   const [serviceStatus, setServiceStatus] = useState<AllowlistServiceStatus | null>(null);
   const [statusLoading, setStatusLoading] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const [connecting, setConnecting] = useState(false);
+  const [clockOffsetMs, setClockOffsetMs] = useState(0);
+  const [reloading, setReloading] = useState(false);
+
+  useEffect(() => {
+    if (!ticket?.serverNow) {
+      setClockOffsetMs(0);
+      return;
+    }
+    const serverMs = Date.parse(ticket.serverNow);
+    if (Number.isFinite(serverMs)) {
+      setClockOffsetMs(serverMs - Date.now());
+    }
+  }, [ticket?.id, ticket?.serverNow, ticket?.estimatedReadyAt]);
 
   useEffect(() => {
     if (!open) {
@@ -114,6 +144,15 @@ export const AllowlistModal: React.FC<AllowlistModalProps> = ({
   }, [open, ticket?.status, ticket?.daemonOnline, ticket?.estimatedReadyAt]);
 
   useEffect(() => {
+    if (!open || ticket?.status !== 'ready') return;
+    const timer = window.setTimeout(() => {
+      setReloading(true);
+      onCompleteAndReload();
+    }, 1800);
+    return () => window.clearTimeout(timer);
+  }, [open, ticket?.status, onCompleteAndReload]);
+
+  useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -127,6 +166,11 @@ export const AllowlistModal: React.FC<AllowlistModalProps> = ({
   if (!open) return null;
 
   const handleClose = () => {
+    if (ticket?.status === 'ready') {
+      setReloading(true);
+      onCompleteAndReload();
+      return;
+    }
     if (exiting) return;
     setExiting(true);
     window.setTimeout(() => {
@@ -166,19 +210,10 @@ export const AllowlistModal: React.FC<AllowlistModalProps> = ({
     onResetTicket();
   };
 
-  const handleConnectNow = async () => {
-    if (connecting) return;
-    setConnecting(true);
-    try {
-      await onConnectSpotify();
-    } catch (err) {
-      setConnecting(false);
-      setFormError(
-        err instanceof Error
-          ? err.message
-          : 'Não foi possível iniciar o login com o Spotify.'
-      );
-    }
+  const handleContinueNow = () => {
+    if (reloading) return;
+    setReloading(true);
+    onCompleteAndReload();
   };
 
   const isWaiting =
@@ -189,7 +224,12 @@ export const AllowlistModal: React.FC<AllowlistModalProps> = ({
       ticket.status === 'adding_user');
 
   const countdown = ticket
-    ? formatCountdownMmSs(ticket.estimatedReadyAt, nowMs)
+    ? formatCountdownMmSs(
+        ticket.estimatedReadyAt,
+        nowMs,
+        clockOffsetMs,
+        getTicketCountdownMaxSeconds(ticket)
+      )
     : '05:00';
   const isFinalizing = isWaiting && ticket.daemonOnline && countdown === '00:00';
 
@@ -354,19 +394,19 @@ export const AllowlistModal: React.FC<AllowlistModalProps> = ({
               Sua conta já está na allowlist!
             </h2>
             <p className="allowlist-modal-copy">
-              Tudo pronto para <strong>{ticket.name}</strong> ({ticket.email}).
-              Conecte-se ao Spotify agora para descobrir o seu Álbum do Dia.
+              Tudo pronto para <strong>{ticket.name}</strong> ({ticket.email}). A página
+              será recarregada agora para você conectar ao Spotify como no primeiro acesso.
             </p>
             {formError && <p className="allowlist-error">{formError}</p>}
             <button
               type="button"
               className="slide-btn slide-btn-connect noselect"
               style={{ marginTop: 6 }}
-              disabled={connecting}
-              onClick={() => void handleConnectNow()}
+              disabled={reloading}
+              onClick={handleContinueNow}
             >
               <span className="text">
-                {connecting ? 'Redirecionando...' : 'Conectar ao Spotify agora'}
+                {reloading ? 'Recarregando...' : 'Continuar para o login agora'}
               </span>
               <span className="icon">{SPOTIFY_ICON}</span>
             </button>

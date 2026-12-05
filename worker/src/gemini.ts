@@ -188,6 +188,7 @@ async function callGeminiJson<T>(
             temperature,
           },
         }),
+        signal: AbortSignal.timeout(22_000),
       });
 
       if (!res.ok) {

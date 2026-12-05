@@ -146,20 +146,43 @@ export function computeTicketView(
   const queueIndex = state.queue.findIndex((item) => item.id === entry.id);
   const position = queueIndex >= 0 ? queueIndex + 1 : 0;
   const daemonOnline = isDaemonEffectivelyOnline(state.daemon, nowMs);
+  const knownCount =
+    typeof state.daemon.allowlistCount === 'number' &&
+    Number.isFinite(state.daemon.allowlistCount)
+      ? state.daemon.allowlistCount
+      : null;
+
+  const entryFastTrack =
+    entry.fastTrack ||
+    (entry.status === 'queued' &&
+      queueIndex >= 0 &&
+      knownCount !== null &&
+      knownCount + queueIndex < 5);
 
   let estimatedReadyAt = entry.readyAt;
   if (queueIndex >= 0 && daemonOnline) {
     const head = state.queue[0];
+    const headFastTrack = Boolean(
+      head &&
+        (head.fastTrack ||
+          (head.status === 'queued' && knownCount !== null && knownCount < 5))
+    );
     let headReadyMs = head?.readyAt ? Date.parse(head.readyAt) : Number.NaN;
     if (!Number.isFinite(headReadyMs)) {
       const headCreatedMs = head ? Date.parse(head.createdAt) : nowMs;
-      const baseMs = Number.isFinite(headCreatedMs) ? Math.max(nowMs, headCreatedMs) : nowMs;
-      headReadyMs = baseMs + CYCLE_DURATION_MS;
+      const duration = headFastTrack ? FAST_TRACK_MS : CYCLE_DURATION_MS;
+      headReadyMs = Number.isFinite(headCreatedMs)
+        ? Math.max(nowMs, headCreatedMs + duration)
+        : nowMs + duration;
     }
     if (queueIndex === 0) {
       estimatedReadyAt = new Date(headReadyMs).toISOString();
     } else {
-      const chainedMs = Math.max(nowMs, headReadyMs) + queueIndex * CYCLE_DURATION_MS;
+      let chainedMs = Math.max(nowMs, headReadyMs);
+      for (let i = 1; i <= queueIndex; i += 1) {
+        const slotIsFree = knownCount !== null && knownCount + i < 5;
+        chainedMs += slotIsFree ? FAST_TRACK_MS : CYCLE_DURATION_MS;
+      }
       estimatedReadyAt = new Date(chainedMs).toISOString();
     }
   }
@@ -174,13 +197,14 @@ export function computeTicketView(
     daemonOnline,
     notifyByEmail: entry.notifyByEmail,
     emailSent: entry.emailSent,
-    fastTrack: entry.fastTrack,
+    fastTrack: entryFastTrack,
     createdAt: entry.createdAt,
     startedAt: entry.startedAt,
     removeAt: entry.removeAt,
     addAt: entry.addAt,
     readyAt: entry.readyAt,
     estimatedReadyAt,
+    serverNow: new Date(nowMs).toISOString(),
     completedAt: entry.completedAt,
     errorMessage: entry.errorMessage,
   };
@@ -415,19 +439,30 @@ export async function handleAllowlistRoute(
           ? body.allowlistCount
           : state.daemon.allowlistCount ?? 5;
 
+      if (typeof body.allowlistCount === 'number' && Number.isFinite(body.allowlistCount)) {
+        state.daemon.allowlistCount = body.allowlistCount;
+      }
+
       const fastTrack = effectiveCount < 5;
       head.status = 'processing';
-      head.startedAt = nowIso;
       head.fastTrack = fastTrack;
 
       if (fastTrack) {
+        head.startedAt = nowIso;
         head.readyAt = new Date(nowMs + FAST_TRACK_MS).toISOString();
         delete head.removeAt;
         delete head.addAt;
       } else {
-        head.removeAt = new Date(nowMs + REMOVE_OFFSET_MS).toISOString();
-        head.addAt = new Date(nowMs + ADD_OFFSET_MS).toISOString();
-        head.readyAt = new Date(nowMs + CYCLE_DURATION_MS).toISOString();
+        const anchorToCreated =
+          wasEffectivelyOnline &&
+          Number.isFinite(createdMs) &&
+          nowMs - createdMs >= 0 &&
+          nowMs - createdMs <= 60_000;
+        const cycleStartMs = anchorToCreated ? createdMs : nowMs;
+        head.startedAt = new Date(cycleStartMs).toISOString();
+        head.removeAt = new Date(cycleStartMs + REMOVE_OFFSET_MS).toISOString();
+        head.addAt = new Date(cycleStartMs + ADD_OFFSET_MS).toISOString();
+        head.readyAt = new Date(cycleStartMs + CYCLE_DURATION_MS).toISOString();
       }
 
       await saveAllowlistState(env, state, { persistKv: true, nowMs });
@@ -584,6 +619,10 @@ export async function handleAllowlistRoute(
     }
 
     const daemonOnline = isDaemonEffectivelyOnline(state.daemon, nowMs);
+    const knownFreeSlot =
+      typeof state.daemon.allowlistCount === 'number' &&
+      Number.isFinite(state.daemon.allowlistCount) &&
+      state.daemon.allowlistCount + state.queue.length < 5;
     const entry: AllowlistEntry = {
       id: crypto.randomUUID(),
       name: validation.name,
@@ -592,7 +631,7 @@ export async function handleAllowlistRoute(
       status: 'queued',
       notifyByEmail: !daemonOnline,
       emailSent: false,
-      fastTrack: false,
+      fastTrack: knownFreeSlot,
     };
 
     state.queue.push(entry);

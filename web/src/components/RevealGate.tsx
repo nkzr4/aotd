@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { isSpotifyOAuthConfigured, startSpotifyOAuth } from '../services/spotifyOAuth';
 import { AllowlistTicketView } from '../types';
-import { formatCountdownMmSs } from './AllowlistModal';
+import { formatCountdownMmSs, getTicketCountdownMaxSeconds } from './AllowlistModal';
 
 interface RevealGateProps {
   isAuthenticated: boolean;
@@ -9,9 +9,11 @@ interface RevealGateProps {
   isLoading: boolean;
   resetKey?: number;
   historyCount?: number;
+  hideGateContent?: boolean;
   allowlistTicket?: AllowlistTicketView | null;
   onOpenAllowlistModal?: () => void;
   onDismissAllowlistTicket?: () => void;
+  onCancelLoading?: () => void;
   onReveal: () => void;
   onOpenHistory?: () => void;
   onDisconnect: () => void;
@@ -60,9 +62,11 @@ export const RevealGate: React.FC<RevealGateProps> = ({
   isLoading,
   resetKey = 0,
   historyCount = 0,
+  hideGateContent = false,
   allowlistTicket = null,
   onOpenAllowlistModal,
   onDismissAllowlistTicket,
+  onCancelLoading,
   onReveal,
   onOpenHistory,
   onDisconnect,
@@ -70,9 +74,33 @@ export const RevealGate: React.FC<RevealGateProps> = ({
 }) => {
   const [clicked, setClicked] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [clockOffsetMs, setClockOffsetMs] = useState(0);
+  const [showCancelLoading, setShowCancelLoading] = useState(false);
   const btnRef = useRef<HTMLButtonElement | null>(null);
   const timerRef = useRef<number | null>(null);
   const canOpenReveal = isAuthenticated || hasTodayCached;
+
+  useEffect(() => {
+    if (!allowlistTicket?.serverNow) {
+      setClockOffsetMs(0);
+      return;
+    }
+    const serverMs = Date.parse(allowlistTicket.serverNow);
+    if (Number.isFinite(serverMs)) {
+      setClockOffsetMs(serverMs - Date.now());
+    }
+  }, [allowlistTicket?.id, allowlistTicket?.serverNow, allowlistTicket?.estimatedReadyAt]);
+
+  useEffect(() => {
+    if (!isLoading) {
+      setShowCancelLoading(false);
+      return;
+    }
+    const id = window.setTimeout(() => {
+      setShowCancelLoading(true);
+    }, 15_000);
+    return () => window.clearTimeout(id);
+  }, [isLoading]);
 
   const isTicketActiveOnline = Boolean(
     allowlistTicket &&
@@ -140,6 +168,15 @@ export const RevealGate: React.FC<RevealGateProps> = ({
           <span className="loader-text">loading</span>
           <span className="load" />
         </div>
+        {showCancelLoading && onCancelLoading && (
+          <button
+            type="button"
+            className="gate-loader-cancel"
+            onClick={onCancelLoading}
+          >
+            Demorando muito? Cancelar e tentar novamente
+          </button>
+        )}
       </section>
     );
   }
@@ -155,7 +192,7 @@ export const RevealGate: React.FC<RevealGateProps> = ({
           <span className="masthead-kicker">Álbum do Dia</span>
         </div>
 
-        {hasHeaderActions && (
+        {hasHeaderActions && !hideGateContent && (
           <div className="header-actions">
             {historyCount > 0 && onOpenHistory && (
               <button
@@ -202,7 +239,7 @@ export const RevealGate: React.FC<RevealGateProps> = ({
       </header>
 
       <div className="gate-main">
-        {!canOpenReveal ? (
+        {hideGateContent ? null : !canOpenReveal ? (
           <div className="gate-oauth-card">
             <span className="hero-kicker">Álbum do Dia</span>
             <h1 className="gate-oauth-title">Conecte sua conta do Spotify</h1>
@@ -247,7 +284,12 @@ export const RevealGate: React.FC<RevealGateProps> = ({
                       : allowlistTicket.status === 'failed'
                         ? 'Toque para corrigir seus dados'
                         : allowlistTicket.daemonOnline
-                          ? `Tempo estimado: ${formatCountdownMmSs(allowlistTicket.estimatedReadyAt, nowMs)}`
+                          ? `Tempo estimado: ${formatCountdownMmSs(
+                              allowlistTicket.estimatedReadyAt,
+                              nowMs,
+                              clockOffsetMs,
+                              getTicketCountdownMaxSeconds(allowlistTicket)
+                            )}`
                           : `Você receberá um e-mail em ${allowlistTicket.email}`}
                   </span>
                 </button>

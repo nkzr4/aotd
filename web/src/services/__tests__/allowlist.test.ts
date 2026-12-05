@@ -4,6 +4,8 @@ import {
   ALLOWLIST_TICKET_KEY,
   clearAllowlistTicket,
   loadAllowlistTicket,
+  markDailyQuotaUsed,
+  resetAllLocalAppState,
   saveAllowlistTicket,
 } from '../storage';
 
@@ -73,6 +75,16 @@ describe('allowlist frontend storage and apiClient', () => {
     saveAllowlistTicket(ticket);
     clearAllowlistTicket();
     expect(loadAllowlistTicket()).toBeNull();
+
+    saveAllowlistTicket(ticket);
+    markDailyQuotaUsed('user-1', '2026-12-05');
+    localStorage.setItem('aotd_history_v1', '[{"id":"1"}]');
+    localStorage.setItem('aotd_daily_cache_v1', '{"user-1":{}}');
+    resetAllLocalAppState();
+    expect(localStorage.getItem('aotd_history_v1')).toBeNull();
+    expect(localStorage.getItem('aotd_daily_quota_v1')).toBeNull();
+    expect(localStorage.getItem('aotd_daily_cache_v1')).toBeNull();
+    expect(localStorage.getItem(ALLOWLIST_TICKET_KEY)).toBeNull();
   });
 
   it('fetches allowlist status, submits waitlist request, and polls ticket via apiClient', async () => {
@@ -184,5 +196,98 @@ describe('allowlist frontend storage and apiClient', () => {
       message: 'Aguarde 5 min antes de solicitar novamente.',
     });
     expect(ApiHttpError).toBeDefined();
+  });
+
+  it('clamps countdown with serverNow offset and maxSeconds so 05:01 never appears and free slots start at <= 00:20', async () => {
+    const { formatCountdownMmSs, getTicketCountdownMaxSeconds } = await import(
+      '../../components/AllowlistModal'
+    );
+
+    const serverNowMs = Date.parse('2026-12-05T12:00:00.000Z');
+    const localBehindMs = serverNowMs - 3_000;
+    const clockOffsetMs = serverNowMs - localBehindMs;
+    const fullTargetIso = new Date(serverNowMs + 300_000).toISOString();
+
+    const fullTicket = makeTicket({
+      fastTrack: false,
+      position: 1,
+      estimatedReadyAt: fullTargetIso,
+    });
+    expect(
+      formatCountdownMmSs(
+        fullTargetIso,
+        localBehindMs,
+        clockOffsetMs,
+        getTicketCountdownMaxSeconds(fullTicket)
+      )
+    ).toBe('05:00');
+    // Even without clock offset, maxSeconds=300 prevents 05:01
+    expect(
+      formatCountdownMmSs(
+        fullTargetIso,
+        localBehindMs,
+        0,
+        getTicketCountdownMaxSeconds(fullTicket)
+      )
+    ).toBe('05:00');
+
+    const freeTicket = makeTicket({
+      fastTrack: true,
+      position: 1,
+      estimatedReadyAt: new Date(serverNowMs + 20_000).toISOString(),
+    });
+    expect(
+      formatCountdownMmSs(
+        freeTicket.estimatedReadyAt,
+        localBehindMs,
+        clockOffsetMs,
+        getTicketCountdownMaxSeconds(freeTicket)
+      )
+    ).toBe('00:20');
+  });
+
+  it('works in browsers without AbortSignal.timeout (iOS Safari < 16.4 / alternative WebViews)', async () => {
+    vi.stubEnv('VITE_API_BASE_URL', 'https://worker.example');
+    vi.resetModules();
+
+    const descriptor = Object.getOwnPropertyDescriptor(AbortSignal, 'timeout');
+    Object.defineProperty(AbortSignal, 'timeout', {
+      configurable: true,
+      value: undefined,
+    });
+
+    try {
+      vi.stubGlobal(
+        'fetch',
+        vi
+          .fn()
+          .mockResolvedValueOnce(new Response(JSON.stringify({ available: true }), { status: 200 }))
+          .mockResolvedValueOnce(
+            new Response(
+              JSON.stringify({ daemonOnline: true, queueLength: 0, maxQueueSize: 20, allowlistCount: 3 }),
+              { status: 200 }
+            )
+          )
+      );
+
+      const { checkGeminiServiceStatus, fetchAllowlistServiceStatus } = await import(
+        '../apiClient'
+      );
+
+      await expect(checkGeminiServiceStatus()).resolves.toEqual({
+        available: true,
+        reason: undefined,
+      });
+      await expect(fetchAllowlistServiceStatus()).resolves.toEqual({
+        daemonOnline: true,
+        queueLength: 0,
+        maxQueueSize: 20,
+        allowlistCount: 3,
+      });
+    } finally {
+      if (descriptor) {
+        Object.defineProperty(AbortSignal, 'timeout', descriptor);
+      }
+    }
   });
 });
