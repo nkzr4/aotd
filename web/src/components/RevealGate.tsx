@@ -98,7 +98,7 @@ export const RevealGate: React.FC<RevealGateProps> = ({
     }
     const id = window.setTimeout(() => {
       setShowCancelLoading(true);
-    }, 15_000);
+    }, 60_000);
     return () => window.clearTimeout(id);
   }, [isLoading]);
 
@@ -169,13 +169,16 @@ export const RevealGate: React.FC<RevealGateProps> = ({
           <span className="load" />
         </div>
         {showCancelLoading && onCancelLoading && (
-          <button
-            type="button"
-            className="gate-loader-cancel"
-            onClick={onCancelLoading}
-          >
-            Demorando muito? Cancelar e tentar novamente
-          </button>
+          <div className="gate-loader-slow">
+            <p className="gate-loader-slow-hint">Demorando muito?</p>
+            <button
+              type="button"
+              className="gate-loader-cancel"
+              onClick={onCancelLoading}
+            >
+              Cancelar e tentar novamente
+            </button>
+          </div>
         )}
       </section>
     );

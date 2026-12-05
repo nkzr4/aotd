@@ -208,7 +208,7 @@ export async function requestRecommendationViaApi(
         tzOffsetMinutes: payload.tzOffsetMinutes ?? getLocalTzOffsetMinutes(),
       }),
     },
-    55_000,
+    120_000,
     signal
   );
   const body = await safeReadJson<DailyRecommendation & { error?: string; code?: string }>(res);
