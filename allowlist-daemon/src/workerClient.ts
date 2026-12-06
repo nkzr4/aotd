@@ -53,6 +53,8 @@ export interface ProgressPayload {
   readyAt?: string;
   errorMessage?: string;
   emailSent?: boolean;
+  alreadyPresent?: boolean;
+  dailyLimitReached?: boolean;
 }
 
 export interface AllowlistWorkerClient {

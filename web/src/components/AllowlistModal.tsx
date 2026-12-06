@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  ApiHttpError,
   fetchAllowlistServiceStatus,
   submitAllowlistRequest,
 } from '../services/apiClient';
@@ -89,6 +90,7 @@ export const AllowlistModal: React.FC<AllowlistModalProps> = ({
   const [clockOffsetMs, setClockOffsetMs] = useState(0);
   const [reloading, setReloading] = useState(false);
   const [finalizingTooLong, setFinalizingTooLong] = useState(false);
+  const [dailyLimitHit, setDailyLimitHit] = useState(false);
   const onCompleteAndReloadRef = useRef(onCompleteAndReload);
   onCompleteAndReloadRef.current = onCompleteAndReload;
 
@@ -112,6 +114,7 @@ export const AllowlistModal: React.FC<AllowlistModalProps> = ({
     }
     setExiting(false);
     setFormError(null);
+    setDailyLimitHit(false);
     setNowMs(Date.now());
 
     if (!ticket) {
@@ -119,7 +122,12 @@ export const AllowlistModal: React.FC<AllowlistModalProps> = ({
       let active = true;
       void fetchAllowlistServiceStatus()
         .then((status) => {
-          if (active) setServiceStatus(status);
+          if (active) {
+            setServiceStatus(status);
+            if (status.dailyLimitReached) {
+              setDailyLimitHit(true);
+            }
+          }
         })
         .catch(() => {
           if (active) setServiceStatus(null);
@@ -234,6 +242,9 @@ export const AllowlistModal: React.FC<AllowlistModalProps> = ({
       });
       onTicketCreated(res.ticket);
     } catch (err) {
+      if (err instanceof ApiHttpError && err.code === 'WAITLIST_DAILY_LIMIT') {
+        setDailyLimitHit(true);
+      }
       setFormError(
         err instanceof Error
           ? err.message
@@ -283,7 +294,31 @@ export const AllowlistModal: React.FC<AllowlistModalProps> = ({
 
         <span className="floating-toast-tag">Acesso à Allowlist</span>
 
-        {!ticket && (
+        {!ticket && (dailyLimitHit || serviceStatus?.dailyLimitReached) && (
+          <>
+            <div className="allowlist-status-pill is-offline">
+              Limite diário atingido (5/5 hoje)
+            </div>
+            <h2 id="allowlist-modal-title" className="allowlist-modal-title">
+              Vagas de hoje esgotadas
+            </h2>
+            <p className="allowlist-modal-copy">
+              O Spotify permite adicionar no máximo{' '}
+              <strong>5 novos usuários por dia</strong> na allowlist, e o limite de
+              hoje já foi atingido. As vagas são liberadas novamente à meia-noite —
+              tente novamente amanhã!
+            </p>
+            <button
+              type="button"
+              className="allowlist-submit-btn"
+              onClick={handleClose}
+            >
+              Entendi, volto amanhã
+            </button>
+          </>
+        )}
+
+        {!ticket && !(dailyLimitHit || serviceStatus?.dailyLimitReached) && (
           <>
             <h2 id="allowlist-modal-title" className="allowlist-modal-title">
               Solicitar entrada no Álbum do Dia
@@ -306,11 +341,25 @@ export const AllowlistModal: React.FC<AllowlistModalProps> = ({
                   {serviceStatus.queueLength === 0
                     ? 'fila livre (~5 min)'
                     : `${serviceStatus.queueLength} ${serviceStatus.queueLength === 1 ? 'pessoa' : 'pessoas'} na fila`}
+                  {typeof serviceStatus.dailyRemaining === 'number'
+                    ? ` • ${serviceStatus.dailyRemaining} ${
+                        serviceStatus.dailyRemaining === 1
+                          ? 'vaga restante'
+                          : 'vagas restantes'
+                      } hoje`
+                    : ''}
                 </div>
               ) : (
                 <div className="allowlist-status-pill is-offline">
                   Automação offline agora &bull; você será avisado por e-mail assim
                   que sua conta entrar
+                  {typeof serviceStatus.dailyRemaining === 'number'
+                    ? ` • ${serviceStatus.dailyRemaining} ${
+                        serviceStatus.dailyRemaining === 1
+                          ? 'vaga restante'
+                          : 'vagas restantes'
+                      } hoje`
+                    : ''}
                 </div>
               )
             ) : null}

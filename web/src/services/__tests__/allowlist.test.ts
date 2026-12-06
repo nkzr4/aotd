@@ -101,6 +101,11 @@ describe('allowlist frontend storage and apiClient', () => {
             queueLength: 1,
             maxQueueSize: 20,
             allowlistCount: 5,
+            dailyLimit: 5,
+            dailyAddedCount: 2,
+            dailyRemaining: 2,
+            dailyLimitReached: false,
+            dailyResetAt: '2026-12-06T03:00:00.000Z',
           }),
           { status: 200 }
         )
@@ -136,6 +141,11 @@ describe('allowlist frontend storage and apiClient', () => {
       queueLength: 1,
       maxQueueSize: 20,
       allowlistCount: 5,
+      dailyLimit: 5,
+      dailyAddedCount: 2,
+      dailyRemaining: 2,
+      dailyLimitReached: false,
+      dailyResetAt: '2026-12-06T03:00:00.000Z',
     });
     expect(fetchMock).toHaveBeenNthCalledWith(
       1,

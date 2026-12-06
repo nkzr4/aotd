@@ -1,4 +1,5 @@
 import {
+  AllowlistDailyQuota,
   AllowlistEntry,
   AllowlistState,
   AllowlistTicketStatus,
@@ -10,6 +11,8 @@ import {
 export const ALLOWLIST_KV_KEY = 'allowlist:state';
 export const ALLOWLIST_DAEMON_KV_KEY = 'allowlist:daemon';
 export const MAX_QUEUE_SIZE = 20;
+export const DAILY_ADD_LIMIT = 5;
+export const DEFAULT_TZ_OFFSET_MINUTES = -180;
 export const CYCLE_DURATION_MS = 5 * 60 * 1000;
 export const REMOVE_OFFSET_MS = 4 * 60 * 1000;
 export const ADD_OFFSET_MS = 4 * 60 * 1000 + 40 * 1000;
@@ -27,7 +30,70 @@ let memoryState: AllowlistState | null = null;
 let lastKvHeartbeatWriteMs = 0;
 const waitlistIpHits = new Map<string, number[]>();
 
-function defaultAllowlistState(): AllowlistState {
+export function resolveAllowlistTzOffsetMinutes(env: Env): number {
+  const raw = env.ALLOWLIST_TZ_OFFSET_MINUTES?.trim();
+  if (!raw) return DEFAULT_TZ_OFFSET_MINUTES;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return DEFAULT_TZ_OFFSET_MINUTES;
+  return Math.max(-720, Math.min(840, Math.trunc(parsed)));
+}
+
+export function getAllowlistDayIso(nowMs: number, tzOffsetMinutes: number): string {
+  return new Date(nowMs + tzOffsetMinutes * 60_000).toISOString().slice(0, 10);
+}
+
+export function getNextMidnightResetIso(nowMs: number, tzOffsetMinutes: number): string {
+  const shifted = new Date(nowMs + tzOffsetMinutes * 60_000);
+  const nextMidnightShiftedMs = Date.UTC(
+    shifted.getUTCFullYear(),
+    shifted.getUTCMonth(),
+    shifted.getUTCDate() + 1,
+    0,
+    0,
+    0,
+    0
+  );
+  return new Date(nextMidnightShiftedMs - tzOffsetMinutes * 60_000).toISOString();
+}
+
+export function normalizeDailyQuotaForDay(
+  quota: AllowlistDailyQuota | undefined,
+  todayIso: string,
+  env: Env
+): AllowlistDailyQuota {
+  let count =
+    quota && quota.date === todayIso && Number.isFinite(quota.count)
+      ? Math.max(0, Math.min(DAILY_ADD_LIMIT, Math.trunc(quota.count)))
+      : 0;
+  if (env.ALLOWLIST_INITIAL_EXHAUSTED_DATE?.trim() === todayIso) {
+    count = Math.max(count, DAILY_ADD_LIMIT);
+  }
+  return { date: todayIso, count };
+}
+
+export function computeDailyQuotaView(
+  state: AllowlistState,
+  nowMs: number,
+  tzOffsetMinutes: number
+): {
+  dailyLimit: number;
+  dailyAddedCount: number;
+  dailyRemaining: number;
+  dailyLimitReached: boolean;
+  dailyResetAt: string;
+} {
+  const dailyAddedCount = state.dailyQuota.count;
+  const dailyRemaining = Math.max(0, DAILY_ADD_LIMIT - dailyAddedCount - state.queue.length);
+  return {
+    dailyLimit: DAILY_ADD_LIMIT,
+    dailyAddedCount,
+    dailyRemaining,
+    dailyLimitReached: dailyRemaining <= 0,
+    dailyResetAt: getNextMidnightResetIso(nowMs, tzOffsetMinutes),
+  };
+}
+
+function defaultAllowlistState(todayIso: string, env: Env): AllowlistState {
   return {
     queue: [],
     recent: [],
@@ -35,6 +101,7 @@ function defaultAllowlistState(): AllowlistState {
       online: false,
       lastSeenAt: null,
     },
+    dailyQuota: normalizeDailyQuotaForDay(undefined, todayIso, env),
   };
 }
 
@@ -43,6 +110,7 @@ function cloneState(state: AllowlistState): AllowlistState {
     queue: state.queue.map((item) => ({ ...item })),
     recent: state.recent.map((item) => ({ ...item })),
     daemon: { ...state.daemon },
+    dailyQuota: { ...state.dailyQuota },
   };
 }
 
@@ -56,16 +124,23 @@ interface StoredQueueState {
   queue?: AllowlistEntry[];
   recent?: AllowlistEntry[];
   daemon?: DaemonHeartbeat;
+  dailyQuota?: AllowlistDailyQuota;
 }
 
-export async function loadAllowlistState(env: Env): Promise<AllowlistState> {
+export async function loadAllowlistState(
+  env: Env,
+  nowMs: number = Date.now()
+): Promise<AllowlistState> {
+  const tzOffsetMinutes = resolveAllowlistTzOffsetMinutes(env);
+  const todayIso = getAllowlistDayIso(nowMs, tzOffsetMinutes);
+
   if (env.AOTD_STORE) {
     try {
       const [storedQueue, storedDaemon] = await Promise.all([
         env.AOTD_STORE.get<StoredQueueState>(ALLOWLIST_KV_KEY, 'json'),
         env.AOTD_STORE.get<DaemonHeartbeat>(ALLOWLIST_DAEMON_KV_KEY, 'json'),
       ]);
-      const fallback = memoryState ?? defaultAllowlistState();
+      const fallback = memoryState ?? defaultAllowlistState(todayIso, env);
       const queue = Array.isArray(storedQueue?.queue) ? storedQueue.queue : fallback.queue;
       const recent = Array.isArray(storedQueue?.recent) ? storedQueue.recent : fallback.recent;
       const daemon =
@@ -74,10 +149,16 @@ export async function loadAllowlistState(env: Env): Promise<AllowlistState> {
           : storedQueue?.daemon && typeof storedQueue.daemon.online === 'boolean'
             ? storedQueue.daemon
             : fallback.daemon;
+      const dailyQuota = normalizeDailyQuotaForDay(
+        storedQueue?.dailyQuota ?? memoryState?.dailyQuota,
+        todayIso,
+        env
+      );
       const normalized: AllowlistState = {
         queue,
         recent,
         daemon,
+        dailyQuota,
       };
       memoryState = cloneState(normalized);
       return normalized;
@@ -85,7 +166,13 @@ export async function loadAllowlistState(env: Env): Promise<AllowlistState> {
       // fallback to memoryState
     }
   }
-  return memoryState ? cloneState(memoryState) : defaultAllowlistState();
+  if (memoryState) {
+    const cloned = cloneState(memoryState);
+    cloned.dailyQuota = normalizeDailyQuotaForDay(cloned.dailyQuota, todayIso, env);
+    memoryState = cloneState(cloned);
+    return cloned;
+  }
+  return defaultAllowlistState(todayIso, env);
 }
 
 export async function saveAllowlistState(
@@ -104,7 +191,11 @@ export async function saveAllowlistState(
     ops.push(
       env.AOTD_STORE.put(
         ALLOWLIST_KV_KEY,
-        JSON.stringify({ queue: state.queue, recent: state.recent })
+        JSON.stringify({
+          queue: state.queue,
+          recent: state.recent,
+          dailyQuota: state.dailyQuota,
+        })
       )
     );
   }
@@ -354,6 +445,8 @@ export async function handleAllowlistRoute(
 
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
+  const tzOffsetMinutes = resolveAllowlistTzOffsetMinutes(env);
+  const todayIso = getAllowlistDayIso(nowMs, tzOffsetMinutes);
 
   // Daemon-authenticated routes (exempt from public origin & IP rate limits)
   if (path.startsWith('/api/allowlist/daemon/')) {
@@ -361,13 +454,15 @@ export async function handleAllowlistRoute(
     if (authErr) return authErr;
 
     if (request.method === 'GET' && path === '/api/allowlist/daemon/poll') {
-      const state = await loadAllowlistState(env);
+      const state = await loadAllowlistState(env, nowMs);
+      const dailyLimitReached = state.dailyQuota.count >= DAILY_ADD_LIMIT;
       return jsonResp(
         {
-          hasPending: state.queue.length > 0,
-          activeEntry: state.queue[0] ?? null,
+          hasPending: !dailyLimitReached && state.queue.length > 0,
+          activeEntry: dailyLimitReached ? null : state.queue[0] ?? null,
           queueLength: state.queue.length,
           daemon: state.daemon,
+          dailyLimitReached,
         },
         200,
         cors
@@ -389,7 +484,7 @@ export async function handleAllowlistRoute(
         return jsonResp({ error: 'Campo online (boolean) é obrigatório.' }, 400, cors);
       }
 
-      const state = await loadAllowlistState(env);
+      const state = await loadAllowlistState(env, nowMs);
       const wasEffectivelyOnline = isDaemonEffectivelyOnline(state.daemon, nowMs);
       const prevOnline = state.daemon.online;
       const prevReason = state.daemon.reason;
@@ -453,7 +548,10 @@ export async function handleAllowlistRoute(
         return jsonResp({ error: 'Corpo JSON inválido.' }, 400, cors);
       }
 
-      const state = await loadAllowlistState(env);
+      const state = await loadAllowlistState(env, nowMs);
+      if (state.dailyQuota.count >= DAILY_ADD_LIMIT) {
+        return jsonResp({ entry: null, dailyLimitReached: true }, 200, cors);
+      }
       const head = state.queue[0];
       if (!head) {
         return jsonResp({ entry: null }, 200, cors);
@@ -531,6 +629,8 @@ export async function handleAllowlistRoute(
         readyAt?: string;
         errorMessage?: string;
         emailSent?: boolean;
+        alreadyPresent?: boolean;
+        dailyLimitReached?: boolean;
       };
       try {
         body = (await request.json()) as typeof body;
@@ -542,7 +642,7 @@ export async function handleAllowlistRoute(
         return jsonResp({ error: 'Parâmetros id e status válidos são obrigatórios.' }, 400, cors);
       }
 
-      const state = await loadAllowlistState(env);
+      const state = await loadAllowlistState(env, nowMs);
       const idx = state.queue.findIndex((item) => item.id === body.id);
       if (idx === -1) {
         return jsonResp({ error: 'Entrada não encontrada na fila ativa.' }, 404, cors);
@@ -557,6 +657,20 @@ export async function handleAllowlistRoute(
       if (typeof body.readyAt === 'string') entry.readyAt = body.readyAt;
       if (typeof body.errorMessage === 'string') entry.errorMessage = body.errorMessage;
       if (typeof body.emailSent === 'boolean') entry.emailSent = body.emailSent;
+
+      if (body.dailyLimitReached === true) {
+        state.dailyQuota = { date: todayIso, count: DAILY_ADD_LIMIT };
+      } else if (
+        !body.alreadyPresent &&
+        !entry.countedInDailyQuota &&
+        (typeof body.addedAt === 'string' || body.status === 'ready')
+      ) {
+        entry.countedInDailyQuota = true;
+        state.dailyQuota = {
+          date: todayIso,
+          count: Math.min(DAILY_ADD_LIMIT, state.dailyQuota.count + 1),
+        };
+      }
 
       const countProvided =
         typeof body.allowlistCount === 'number' && Number.isFinite(body.allowlistCount);
@@ -590,13 +704,15 @@ export async function handleAllowlistRoute(
   }
 
   if (request.method === 'GET' && path === '/api/allowlist/status') {
-    const state = await loadAllowlistState(env);
+    const state = await loadAllowlistState(env, nowMs);
+    const dailyQuotaView = computeDailyQuotaView(state, nowMs, tzOffsetMinutes);
     return jsonResp(
       {
         daemonOnline: isDaemonEffectivelyOnline(state.daemon, nowMs),
         queueLength: state.queue.length,
         maxQueueSize: MAX_QUEUE_SIZE,
         allowlistCount: state.daemon.allowlistCount ?? null,
+        ...dailyQuotaView,
       },
       200,
       cors
@@ -616,7 +732,7 @@ export async function handleAllowlistRoute(
       return jsonResp({ error: validation.error }, 400, cors);
     }
 
-    const state = await loadAllowlistState(env);
+    const state = await loadAllowlistState(env, nowMs);
 
     // Deduplicate active queue entries by normalized email
     const existing = state.queue.find((item) => item.email === validation.email);
@@ -627,6 +743,20 @@ export async function handleAllowlistRoute(
           ticket: computeTicketView(state, existing, nowMs),
         },
         200,
+        cors
+      );
+    }
+
+    const dailyQuotaView = computeDailyQuotaView(state, nowMs, tzOffsetMinutes);
+    if (dailyQuotaView.dailyLimitReached) {
+      return jsonResp(
+        {
+          code: 'WAITLIST_DAILY_LIMIT',
+          error:
+            'O limite diário de 5 novos usuários na allowlist do Spotify já foi atingido hoje. Tente novamente amanhã após a meia-noite.',
+          ...dailyQuotaView,
+        },
+        429,
         cors
       );
     }

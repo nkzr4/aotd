@@ -3,6 +3,7 @@ import {
   ALLOWLIST_DAEMON_KV_KEY,
   ALLOWLIST_KV_KEY,
   CYCLE_DURATION_MS,
+  DAILY_ADD_LIMIT,
   DAEMON_OFFLINE_THRESHOLD_MS,
   FAST_TRACK_MS,
   KV_HEARTBEAT_WRITE_INTERVAL_MS,
@@ -301,8 +302,8 @@ describe('allowlist waitlist worker routes', () => {
     );
     expect(rateLimitedRes.status).toBe(429);
 
-    // Fill queue up to MAX_QUEUE_SIZE from distinct IPs, then verify 21st returns 503
-    for (let i = 4; i <= MAX_QUEUE_SIZE; i += 1) {
+    // Fill queue up to DAILY_ADD_LIMIT (5) from distinct IPs, then verify 6th returns 429 WAITLIST_DAILY_LIMIT
+    for (let i = 4; i <= DAILY_ADD_LIMIT; i += 1) {
       const r = await handleRequest(
         makeReq('/api/allowlist/request', {
           method: 'POST',
@@ -321,8 +322,12 @@ describe('allowlist waitlist worker routes', () => {
       }),
       env
     );
-    expect(fullRes.status).toBe(503);
-    expect(await fullRes.json()).toMatchObject({ code: 'WAITLIST_FULL' });
+    expect(fullRes.status).toBe(429);
+    expect(await fullRes.json()).toMatchObject({
+      code: 'WAITLIST_DAILY_LIMIT',
+      dailyLimitReached: true,
+      dailyLimit: DAILY_ADD_LIMIT,
+    });
   });
 
   it('tracks notifyByEmail transitions, full 5-min vs fast-track claim, chained ETAs, and re-entry cooldown', async () => {
@@ -639,5 +644,179 @@ describe('allowlist waitlist worker routes', () => {
     const pollBody = (await pollRes.json()) as { ticket: any };
     expect(pollBody.ticket.addedAt).toBe(addedAtIso);
     expect(pollBody.ticket.status).toBe('adding_user');
+  });
+
+  it('pre-exhausts ALLOWLIST_INITIAL_EXHAUSTED_DATE, blocks requests, and resets automatically at local midnight (UTC-3)', async () => {
+    const { kv } = createTrackedKv();
+    const env: Env = {
+      ...makeEnv(kv),
+      ALLOWLIST_TZ_OFFSET_MINUTES: '-180',
+      ALLOWLIST_INITIAL_EXHAUSTED_DATE: '2026-12-05',
+    };
+
+    // 2026-12-05 23:59:00 UTC-3 = 2026-12-06 02:59:00 UTC
+    vi.setSystemTime(new Date('2026-12-06T02:59:00.000Z'));
+
+    const statusBefore = await handleRequest(
+      makeReq('/api/allowlist/status', { ip: '6.6.6.1' }),
+      env
+    );
+    expect(await statusBefore.json()).toMatchObject({
+      dailyLimit: 5,
+      dailyAddedCount: 5,
+      dailyRemaining: 0,
+      dailyLimitReached: true,
+      dailyResetAt: '2026-12-06T03:00:00.000Z',
+    });
+
+    const blockedReq = await handleRequest(
+      makeReq('/api/allowlist/request', {
+        method: 'POST',
+        ip: '6.6.6.1',
+        body: { name: 'Late User', email: 'late@example.com' },
+      }),
+      env
+    );
+    expect(blockedReq.status).toBe(429);
+    expect(await blockedReq.json()).toMatchObject({
+      code: 'WAITLIST_DAILY_LIMIT',
+      dailyLimitReached: true,
+      dailyResetAt: '2026-12-06T03:00:00.000Z',
+    });
+
+    // Advance 61s -> 2026-12-06 00:00:01 UTC-3 (midnight reset)
+    vi.advanceTimersByTime(61_000);
+
+    const statusAfter = await handleRequest(
+      makeReq('/api/allowlist/status', { ip: '6.6.6.1' }),
+      env
+    );
+    expect(await statusAfter.json()).toMatchObject({
+      dailyLimit: 5,
+      dailyAddedCount: 0,
+      dailyRemaining: 5,
+      dailyLimitReached: false,
+      dailyResetAt: '2026-12-07T03:00:00.000Z',
+    });
+
+    const allowedReq = await handleRequest(
+      makeReq('/api/allowlist/request', {
+        method: 'POST',
+        ip: '6.6.6.1',
+        body: { name: 'Next Day User', email: 'nextday@example.com' },
+      }),
+      env
+    );
+    expect(allowedReq.status).toBe(201);
+  });
+
+  it('counts addedAt+ready once, skips alreadyPresent, and pauses daemon poll/claim when dailyLimitReached is signaled', async () => {
+    const { kv } = createTrackedKv();
+    const env = makeEnv(kv);
+
+    // 1. New user added (addedAt + ready) -> counts exactly 1 (not 2)
+    const r1 = await handleRequest(
+      makeReq('/api/allowlist/request', {
+        method: 'POST',
+        ip: '7.7.7.1',
+        body: { name: 'User A', email: 'usera@example.com' },
+      }),
+      env
+    );
+    const t1 = ((await r1.json()) as { ticket: any }).ticket;
+    await handleRequest(
+      makeReq('/api/allowlist/daemon/progress', {
+        method: 'POST',
+        token: 'secret-admin-token',
+        body: { id: t1.id, status: 'adding_user', addedAt: '2026-12-05T12:01:00.000Z' },
+      }),
+      env
+    );
+    await handleRequest(
+      makeReq('/api/allowlist/daemon/progress', {
+        method: 'POST',
+        token: 'secret-admin-token',
+        body: { id: t1.id, status: 'ready' },
+      }),
+      env
+    );
+
+    const status1 = await (
+      await handleRequest(makeReq('/api/allowlist/status', { ip: '7.7.7.1' }), env)
+    ).json();
+    expect(status1).toMatchObject({ dailyAddedCount: 1, dailyRemaining: 4 });
+
+    // 2. Already-present user -> does NOT increment dailyAddedCount
+    const r2 = await handleRequest(
+      makeReq('/api/allowlist/request', {
+        method: 'POST',
+        ip: '7.7.7.2',
+        body: { name: 'User B', email: 'userb@example.com' },
+      }),
+      env
+    );
+    const t2 = ((await r2.json()) as { ticket: any }).ticket;
+    await handleRequest(
+      makeReq('/api/allowlist/daemon/progress', {
+        method: 'POST',
+        token: 'secret-admin-token',
+        body: { id: t2.id, status: 'ready', alreadyPresent: true },
+      }),
+      env
+    );
+
+    const status2 = await (
+      await handleRequest(makeReq('/api/allowlist/status', { ip: '7.7.7.2' }), env)
+    ).json();
+    expect(status2).toMatchObject({ dailyAddedCount: 1, dailyRemaining: 4 });
+
+    // 3. Daemon hits Spotify daily limit on next entry -> dailyAddedCount becomes 5 and poll/claim pause
+    const r3 = await handleRequest(
+      makeReq('/api/allowlist/request', {
+        method: 'POST',
+        ip: '7.7.7.3',
+        body: { name: 'User C', email: 'userc@example.com' },
+      }),
+      env
+    );
+    const t3 = ((await r3.json()) as { ticket: any }).ticket;
+    await handleRequest(
+      makeReq('/api/allowlist/daemon/progress', {
+        method: 'POST',
+        token: 'secret-admin-token',
+        body: {
+          id: t3.id,
+          status: 'failed',
+          dailyLimitReached: true,
+          errorMessage: 'Limite diário atingido.',
+        },
+      }),
+      env
+    );
+
+    const status3 = await (
+      await handleRequest(makeReq('/api/allowlist/status', { ip: '7.7.7.3' }), env)
+    ).json();
+    expect(status3).toMatchObject({
+      dailyAddedCount: 5,
+      dailyRemaining: 0,
+      dailyLimitReached: true,
+    });
+
+    const pollPaused = await (
+      await handleRequest(
+        makeReq('/api/allowlist/daemon/poll', { token: 'secret-admin-token' }),
+        env
+      )
+    ).json();
+    expect(pollPaused).toMatchObject({ hasPending: false, dailyLimitReached: true });
+
+    const claimPaused = await (
+      await handleRequest(
+        makeReq('/api/allowlist/daemon/claim', { method: 'POST', token: 'secret-admin-token' }),
+        env
+      )
+    ).json();
+    expect(claimPaused).toMatchObject({ entry: null, dailyLimitReached: true });
   });
 });

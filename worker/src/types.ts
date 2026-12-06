@@ -4,6 +4,8 @@ export interface Env {
   GEMINI_MODEL?: string;
   ALLOWED_ORIGINS?: string;
   ALLOWLIST_ADMIN_TOKEN?: string;
+  ALLOWLIST_TZ_OFFSET_MINUTES?: string;
+  ALLOWLIST_INITIAL_EXHAUSTED_DATE?: string;
 }
 
 export type AllowlistTicketStatus =
@@ -23,6 +25,7 @@ export interface AllowlistEntry {
   notifyByEmail: boolean;
   emailSent: boolean;
   fastTrack: boolean;
+  countedInDailyQuota?: boolean;
   startedAt?: string;
   removeAt?: string;
   addAt?: string;
@@ -39,10 +42,16 @@ export interface DaemonHeartbeat {
   allowlistCount?: number;
 }
 
+export interface AllowlistDailyQuota {
+  date: string;
+  count: number;
+}
+
 export interface AllowlistState {
   queue: AllowlistEntry[];
   recent: AllowlistEntry[];
   daemon: DaemonHeartbeat;
+  dailyQuota: AllowlistDailyQuota;
 }
 
 export interface AllowlistTicketView {

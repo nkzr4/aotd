@@ -14,6 +14,13 @@ export class SpotifyFormValidationError extends Error {
   }
 }
 
+export class SpotifyDailyLimitError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SpotifyDailyLimitError';
+  }
+}
+
 export interface AllowlistUserRow {
   index: number;
   name: string;
@@ -291,6 +298,15 @@ export class SpotifyDashboardController implements DashboardController {
       if (await errorLocator.isVisible().catch(() => false)) {
         const msg = (await errorLocator.innerText().catch(() => '')).trim();
         if (msg) {
+          if (
+            /24\s*h|daily|too\s*many|quota|rate\s*limit|maximum\s+number\s+of\s+users\s+added|try\s+again\s+(later|tomorrow)/i.test(
+              msg
+            )
+          ) {
+            throw new SpotifyDailyLimitError(
+              `O limite diário de 5 novos usuários na allowlist do Spotify foi atingido hoje (${msg}). Tente novamente amanhã após a meia-noite.`
+            );
+          }
           throw new SpotifyFormValidationError(
             `O Spotify recusou o cadastro (${msg}). Confira se o nome e o e-mail estão corretos.`
           );

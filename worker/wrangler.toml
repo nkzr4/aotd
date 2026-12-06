@@ -5,6 +5,8 @@ compatibility_date = "2026-01-01"
 [vars]
 GEMINI_MODEL = "gemini-flash-latest"
 ALLOWED_ORIGINS = "https://nkzr4.github.io"
+ALLOWLIST_TZ_OFFSET_MINUTES = "-180"
+ALLOWLIST_INITIAL_EXHAUSTED_DATE = "2026-12-05"
 
 [[kv_namespaces]]
 binding = "AOTD_STORE"

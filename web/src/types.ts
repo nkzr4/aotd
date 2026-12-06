@@ -114,4 +114,9 @@ export interface AllowlistServiceStatus {
   queueLength: number;
   maxQueueSize: number;
   allowlistCount: number | null;
+  dailyLimit?: number;
+  dailyAddedCount?: number;
+  dailyRemaining?: number;
+  dailyLimitReached?: boolean;
+  dailyResetAt?: string;
 }

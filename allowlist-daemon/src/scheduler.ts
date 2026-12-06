@@ -2,6 +2,7 @@ import { Mailer } from './mailer';
 import {
   DashboardController,
   SessionExpiredError,
+  SpotifyDailyLimitError,
   SpotifyFormValidationError,
 } from './spotifyDashboard';
 import { AllowlistEntry, AllowlistWorkerClient } from './workerClient';
@@ -141,6 +142,7 @@ export class AllowlistScheduler {
           status: 'ready',
           allowlistCount: users.length,
           emailSent,
+          alreadyPresent: true,
         });
         return;
       }
@@ -243,6 +245,16 @@ export class AllowlistScheduler {
     } catch (err) {
       if (err instanceof SessionExpiredError) {
         throw err;
+      }
+      if (err instanceof SpotifyDailyLimitError) {
+        await this.workerClient.progress({
+          id: entry.id,
+          status: 'failed',
+          dailyLimitReached: true,
+          errorMessage:
+            'O limite diário de 5 novos usuários na allowlist do Spotify foi atingido hoje. Tente novamente amanhã após a meia-noite.',
+        });
+        return;
       }
       if (err instanceof SpotifyFormValidationError) {
         await this.workerClient.progress({

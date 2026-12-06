@@ -11,6 +11,7 @@ import {
   AllowlistUserRow,
   DashboardController,
   SessionExpiredError,
+  SpotifyDailyLimitError,
   SpotifyFormValidationError,
 } from '../spotifyDashboard';
 import {
@@ -285,7 +286,11 @@ describe('AllowlistScheduler', () => {
     expect(mocks.dashboard.addUser).not.toHaveBeenCalled();
     expect(mocks.mailer.sendUserReadyEmail).toHaveBeenCalledTimes(1);
     expect(mocks.progressCalls).toHaveLength(1);
-    expect(mocks.progressCalls[0]).toMatchObject({ status: 'ready', emailSent: true });
+    expect(mocks.progressCalls[0]).toMatchObject({
+      status: 'ready',
+      emailSent: true,
+      alreadyPresent: true,
+    });
   });
 
   it('pauses queue as offline and sends admin alert only once per SessionExpiredError outage', async () => {
@@ -387,6 +392,38 @@ describe('AllowlistScheduler', () => {
       id: 'entry-1',
       status: 'ready',
       emailSent: false,
+    });
+  });
+
+  it('signals dailyLimitReached when Spotify rejects addition due to 24h/daily limit', async () => {
+    const clock = createFakeClock();
+    const entry = makeEntry({ notifyByEmail: false });
+    const mocks = createMocks({ users: makeUsers(2), entry });
+
+    vi.spyOn(mocks.dashboard, 'addUser').mockRejectedValue(
+      new SpotifyDailyLimitError('You have reached the 24h user limit.')
+    );
+
+    const scheduler = new AllowlistScheduler({
+      dashboard: mocks.dashboard,
+      workerClient: mocks.workerClient,
+      mailer: mocks.mailer,
+      config: {
+        protectedEmails: new Set(),
+        siteUrl: 'https://nkzr4.github.io/album-of-the-day/',
+        adminAlertEmail: 'owner@example.com',
+        dashboardUsersUrl: 'https://developer.spotify.com/dashboard/cid/users',
+      },
+      sleep: clock.sleep,
+      now: clock.now,
+    });
+
+    const result = await scheduler.tick();
+    expect(result).toBe('processed');
+    expect(mocks.progressCalls.at(-1)).toMatchObject({
+      id: 'entry-1',
+      status: 'failed',
+      dailyLimitReached: true,
     });
   });
 });
