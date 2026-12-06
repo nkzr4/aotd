@@ -2,6 +2,8 @@ export interface Env {
   AOTD_STORE?: KVNamespace;
   GEMINI_API_KEY?: string;
   GEMINI_MODEL?: string;
+  GEMINI_PROPOSE_MODEL?: string;
+  GEMINI_CURATE_MODEL?: string;
   ALLOWED_ORIGINS?: string;
   ALLOWLIST_ADMIN_TOKEN?: string;
   ALLOWLIST_TZ_OFFSET_MINUTES?: string;

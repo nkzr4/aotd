@@ -60,11 +60,16 @@ export interface GeminiAvailabilityResult {
   reason?: string;
 }
 
+export type GeminiTaskStage = 'propose' | 'curate';
+
 const HEALTHY_CACHE_TTL_MS = 60_000;
 const UNHEALTHY_CACHE_TTL_MS = 30_000;
+const MODEL_QUOTA_COOLDOWN_MS = 15 * 60_000;
+const MODEL_NOT_FOUND_COOLDOWN_MS = 60 * 60_000;
 
 let cachedStatus: { result: GeminiAvailabilityResult; expiresAt: number } | null = null;
 let outageBreaker: { until: number; reason: string } | null = null;
+const modelCooldownUntil = new Map<string, number>();
 
 export function recordGeminiOutage(httpStatus: number): void {
   const isQuotaOrAuth = httpStatus === 429 || httpStatus === 401 || httpStatus === 403;
@@ -86,19 +91,32 @@ export function recordGeminiOutage(httpStatus: number): void {
 export function resetGeminiStatusForTests(): void {
   cachedStatus = null;
   outageBreaker = null;
+  modelCooldownUntil.clear();
 }
 
-function getModelsToTry(env: Env): string[] {
-  const primaryModel = env.GEMINI_MODEL || 'gemini-flash-latest';
-  return Array.from(
-    new Set([
-      primaryModel,
-      'gemini-flash-latest',
-      'gemini-flash-lite-latest',
-      'gemini-3.6-flash',
-      'gemini-3.5-flash',
-    ])
-  );
+export function getModelsToTry(env: Env, stage: GeminiTaskStage = 'curate'): string[] {
+  const base =
+    stage === 'propose'
+      ? [
+          env.GEMINI_PROPOSE_MODEL?.trim() || 'gemini-3.5-flash-lite',
+          'gemini-3.5-flash-lite',
+          'gemini-flash-lite-latest',
+          'gemini-3.6-flash',
+          'gemini-3.8-flash',
+        ]
+      : [
+          env.GEMINI_CURATE_MODEL?.trim() || env.GEMINI_MODEL?.trim() || 'gemini-3.8-flash',
+          'gemini-3.8-flash',
+          'gemini-3.6-flash',
+          'gemini-3.5-flash-lite',
+          'gemini-flash-lite-latest',
+        ];
+
+  const unique = Array.from(new Set(base.filter(Boolean)));
+  const now = Date.now();
+  const ready = unique.filter((model) => (modelCooldownUntil.get(model) ?? 0) <= now);
+  const cooling = unique.filter((model) => (modelCooldownUntil.get(model) ?? 0) > now);
+  return [...ready, ...cooling];
 }
 
 /**
@@ -118,8 +136,15 @@ export async function checkGeminiAvailability(env: Env): Promise<GeminiAvailabil
     return cachedStatus.result;
   }
 
-  const primary = env.GEMINI_MODEL || 'gemini-flash-latest';
-  const probeModels = Array.from(new Set([primary, 'gemini-flash-lite-latest']));
+  const probeModels = Array.from(
+    new Set([
+      env.GEMINI_PROPOSE_MODEL?.trim() || 'gemini-3.5-flash-lite',
+      'gemini-3.5-flash-lite',
+      env.GEMINI_CURATE_MODEL?.trim() || env.GEMINI_MODEL?.trim() || 'gemini-3.8-flash',
+      'gemini-3.6-flash',
+      'gemini-flash-lite-latest',
+    ])
+  );
   let lastReason = 'network_error';
 
   for (const model of probeModels) {
@@ -164,11 +189,12 @@ export async function checkGeminiAvailability(env: Env): Promise<GeminiAvailabil
 async function callGeminiJson<T>(
   env: Env,
   prompt: string,
-  temperature = 0.65
+  temperature = 0.65,
+  stage: GeminiTaskStage = 'curate'
 ): Promise<T | null> {
   if (!env.GEMINI_API_KEY) return null;
 
-  const modelsToTry = getModelsToTry(env);
+  const modelsToTry = getModelsToTry(env, stage);
   let lastHttpStatus = 0;
   let hadValidHttpResponse = false;
 
@@ -193,11 +219,17 @@ async function callGeminiJson<T>(
 
       if (!res.ok) {
         lastHttpStatus = res.status;
+        if (res.status === 429) {
+          modelCooldownUntil.set(model, Date.now() + MODEL_QUOTA_COOLDOWN_MS);
+        } else if (res.status === 404) {
+          modelCooldownUntil.set(model, Date.now() + MODEL_NOT_FOUND_COOLDOWN_MS);
+        }
         const errText = await res.text().catch(() => '');
         console.error(`[gemini] model=${model} HTTP ${res.status}: ${errText.slice(0, 240)}`);
         continue;
       }
 
+      modelCooldownUntil.delete(model);
       hadValidHttpResponse = true;
       const body = (await res.json()) as {
         candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
@@ -239,7 +271,7 @@ export async function proposeAcclaimedAlbumsWithGemini(
   ).slice(0, 60);
 
   const prompt = [
-    'Você é um curador musical especialista seguindo rigorosamente o método da skill Album of the Day (/aotd).',
+    'Você é um curador musical especialista do Album of the Day (AOTD).',
     options.deepCutMode
       ? 'O usuário já ouviu os álbuns mais óbvios do estilo. Agora sugira 14 ÁLBUNS DE ESTÚDIO REAIS, MENOS ÓBVIOS (deep cuts, descobertas internacionais, cenas independentes, álbuns cult e lançamentos recentes fora do mainstream imediato) igualmente ACLAMADOS pela crítica/comunidade (Rate Your Music, Album of the Year, Metacritic, Pitchfork, AllMusic) que o usuário NUNCA OUVIU.'
       : 'Analise o perfil real do Spotify abaixo e sugira 14 ÁLBUNS DE ESTÚDIO REAIS, COMPLETOS E ACLAMADOS pela crítica/comunidade (Rate Your Music, Album of the Year, Metacritic, Pitchfork, AllMusic) que o usuário AINDA NÃO OUVIU.',
@@ -288,7 +320,8 @@ export async function proposeAcclaimedAlbumsWithGemini(
   const raw = await callGeminiJson<GeminiProposalsJson>(
     env,
     prompt,
-    options.deepCutMode ? 0.9 : 0.75
+    options.deepCutMode ? 0.9 : 0.75,
+    'propose'
   );
   return {
     proposals: Array.isArray(raw?.proposals)
@@ -478,10 +511,10 @@ export async function curateWithGemini(
   if (!env.GEMINI_API_KEY || finalists.length < 3) return null;
 
   const prompt = [
-    'Você é o editor musical da skill Album of the Day (/aotd) escrevendo em português brasileiro (PT-BR) rico, específico e envolvente (no mesmo nível editorial de resenhas sobre discos como "Endlessness" de Nala Sinephro ou "Souvlaki" do Slowdive).',
+    'Você é o editor musical do Album of the Day (AOTD) escrevendo em português brasileiro (PT-BR) rico, específico e envolvente (no mesmo nível editorial de resenhas sobre discos como "Endlessness" de Nala Sinephro ou "Souvlaki" do Slowdive).',
     '',
     'MISSÃO:',
-    'Avalie os álbuns verificados no Spotify abaixo aplicando a rubrica 0–100 de /aotd e escolha:',
+    'Avalie os álbuns verificados no Spotify abaixo aplicando a rubrica 0–100 do AOTD e escolha:',
     '- main_album_id (#1 Álbum do Dia): OBRIGATORIAMENTE um álbum com is_unheard: true (estritamente inédito para o usuário), com a maior pontuação combinando afinidade 7d/histórico + aclamação crítica + contemporaneidade + novidade.',
     '- alternatives: exatamente 2 sugestões alternativas de ARTISTAS DISTINTOS do #1 e entre si. Priorize álbuns com is_unheard: true; só use is_unheard: false como último recurso caso não haja finalistas inéditos suficientes de artistas distintos.',
     '',
@@ -567,5 +600,5 @@ export async function curateWithGemini(
     }),
   ].join('\n');
 
-  return callGeminiJson<GeminiCurationJson>(env, prompt, 0.6);
+  return callGeminiJson<GeminiCurationJson>(env, prompt, 0.6, 'curate');
 }

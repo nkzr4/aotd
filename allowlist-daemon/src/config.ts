@@ -82,7 +82,7 @@ export function loadConfig(options?: { requireApiConfig?: boolean }): DaemonConf
     spotifyClientId,
     dashboardUsersUrl,
     protectedEmails,
-    siteUrl: (process.env.SITE_URL ?? 'https://nkzr4.github.io/album-of-the-day/').trim(),
+    siteUrl: (process.env.SITE_URL ?? 'https://nkzr4.github.io/aotd/').trim(),
     gmailUser,
     gmailAppPassword,
     adminAlertEmail,

@@ -168,7 +168,7 @@ describe('AllowlistScheduler', () => {
       mailer: mocks.mailer,
       config: {
         protectedEmails: new Set(['owner@example.com']),
-        siteUrl: 'https://nkzr4.github.io/album-of-the-day/',
+        siteUrl: 'https://nkzr4.github.io/aotd/',
         adminAlertEmail: 'owner@example.com',
         dashboardUsersUrl: 'https://developer.spotify.com/dashboard/cid/users',
       },
@@ -227,7 +227,7 @@ describe('AllowlistScheduler', () => {
       mailer: mocks.mailer,
       config: {
         protectedEmails: new Set(),
-        siteUrl: 'https://nkzr4.github.io/album-of-the-day/',
+        siteUrl: 'https://nkzr4.github.io/aotd/',
         adminAlertEmail: 'owner@example.com',
         dashboardUsersUrl: 'https://developer.spotify.com/dashboard/cid/users',
       },
@@ -273,7 +273,7 @@ describe('AllowlistScheduler', () => {
       mailer: mocks.mailer,
       config: {
         protectedEmails: new Set(),
-        siteUrl: 'https://nkzr4.github.io/album-of-the-day/',
+        siteUrl: 'https://nkzr4.github.io/aotd/',
         adminAlertEmail: 'owner@example.com',
         dashboardUsersUrl: 'https://developer.spotify.com/dashboard/cid/users',
       },
@@ -306,7 +306,7 @@ describe('AllowlistScheduler', () => {
       mailer: mocks.mailer,
       config: {
         protectedEmails: new Set(),
-        siteUrl: 'https://nkzr4.github.io/album-of-the-day/',
+        siteUrl: 'https://nkzr4.github.io/aotd/',
         adminAlertEmail: 'owner@example.com',
         dashboardUsersUrl: 'https://developer.spotify.com/dashboard/cid/users',
       },
@@ -342,7 +342,7 @@ describe('AllowlistScheduler', () => {
       mailer: mocks.mailer,
       config: {
         protectedEmails: new Set(),
-        siteUrl: 'https://nkzr4.github.io/album-of-the-day/',
+        siteUrl: 'https://nkzr4.github.io/aotd/',
         adminAlertEmail: 'owner@example.com',
         dashboardUsersUrl: 'https://developer.spotify.com/dashboard/cid/users',
       },
@@ -378,7 +378,7 @@ describe('AllowlistScheduler', () => {
       mailer: mocks.mailer,
       config: {
         protectedEmails: new Set(),
-        siteUrl: 'https://nkzr4.github.io/album-of-the-day/',
+        siteUrl: 'https://nkzr4.github.io/aotd/',
         adminAlertEmail: 'owner@example.com',
         dashboardUsersUrl: 'https://developer.spotify.com/dashboard/cid/users',
       },
@@ -410,7 +410,7 @@ describe('AllowlistScheduler', () => {
       mailer: mocks.mailer,
       config: {
         protectedEmails: new Set(),
-        siteUrl: 'https://nkzr4.github.io/album-of-the-day/',
+        siteUrl: 'https://nkzr4.github.io/aotd/',
         adminAlertEmail: 'owner@example.com',
         dashboardUsersUrl: 'https://developer.spotify.com/dashboard/cid/users',
       },

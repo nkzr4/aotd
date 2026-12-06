@@ -1,6 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildFallbackRecommendation } from '../fallback';
 import {
+  checkGeminiAvailability,
+  curateWithGemini,
+  getModelsToTry,
+  proposeAcclaimedAlbumsWithGemini,
   recordGeminiOutage,
   resetGeminiStatusForTests,
   validateAndAssembleGeminiResult,
@@ -22,7 +26,7 @@ import {
   scoreGenreFusion,
   selectLastNActiveDays,
 } from '../spotify';
-import { RecentPlayEntry, SpotifyFinalist } from '../types';
+import { OAuthProfileData, RecentPlayEntry, SpotifyFinalist } from '../types';
 
 function makeFinalist(
   albumId: string,
@@ -81,6 +85,7 @@ function createMockKv(): KVNamespace {
 describe('worker eligibility, matching, Gemini validator, fallback, and router', () => {
   afterEach(() => {
     vi.restoreAllMocks();
+    resetGeminiStatusForTests();
   });
   it('filters out singles, short EPs, live recordings, and greatest hits', () => {
     expect(
@@ -707,5 +712,224 @@ describe('worker eligibility, matching, Gemini validator, fallback, and router',
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  function makeOAuthProfile(): OAuthProfileData {
+    return {
+      userId: 'hybrid-user',
+      label: 'Spotify (Hybrid)',
+      plays7dCount: 25,
+      activeDaysCount: 5,
+      sparse7dFallback: false,
+      recentArtists: [{ name: 'Nala Sinephro', genres: ['nu-jazz', 'ambient'], playCount: 12 }],
+      longTermArtists: [{ name: 'Radiohead', genres: ['art rock', 'electronic'], playCount: 0 }],
+      familiarArtistIds: ['a1'],
+      knownArtistNames: ['Nala Sinephro', 'Radiohead'],
+      excludedAlbumIds: new Set<string>(),
+      excludedAlbumKeys: new Set<string>(),
+      weights7d: { 'nu-jazz': 1, ambient: 0.7 },
+      weightsLong: { 'art rock': 0.9, electronic: 0.8 },
+      dominant7dGenres: ['nu-jazz', 'ambient'],
+      dominant7dGenreStats: [
+        {
+          genre: 'nu-jazz',
+          plays: 12,
+          sharePct: 60,
+          distinctDays: 4,
+          distinctArtists: 2,
+          inLongTerm: false,
+          groundedScore: 90,
+        },
+      ],
+      filteredNoiseGenresCount: 0,
+      mergedRecentPlays: [],
+      frequentGenrePairs: [['nu-jazz', 'electronic']],
+      profileSnapshot: {
+        top7dGenres: ['nu-jazz', 'ambient'],
+        topLongTermGenres: ['art rock', 'electronic'],
+        frequentGenrePairs: [['nu-jazz', 'electronic']],
+      },
+      excludedSampleTitles: [],
+    };
+  }
+
+  it('routes propose stage to Flash Lite and curate stage to 3.8 -> 3.6 -> Flash Lite', () => {
+    resetGeminiStatusForTests();
+    const env = { GEMINI_API_KEY: 'test-key' };
+
+    const proposeModels = getModelsToTry(env, 'propose');
+    expect(proposeModels[0]).toBe('gemini-3.5-flash-lite');
+    expect(proposeModels.indexOf('gemini-3.8-flash')).toBeGreaterThan(0);
+
+    const curateModels = getModelsToTry(env, 'curate');
+    expect(curateModels.slice(0, 4)).toEqual([
+      'gemini-3.8-flash',
+      'gemini-3.6-flash',
+      'gemini-3.5-flash-lite',
+      'gemini-flash-lite-latest',
+    ]);
+  });
+
+  it('fails over curateWithGemini on HTTP 429 and cools down exhausted model across subsequent calls', async () => {
+    resetGeminiStatusForTests();
+    const env = { GEMINI_API_KEY: 'test-key' };
+    const profile = makeOAuthProfile();
+    const finalists = [
+      makeFinalist('alb1', 'Artist A', 'Album 1', 2024, 66),
+      makeFinalist('alb2', 'Artist B', 'Album 2', 2025, 63),
+      makeFinalist('alb3', 'Artist C', 'Classic 1995', 1995, 55),
+    ];
+
+    const calledModels: string[] = [];
+    const sampleCuration = {
+      main_album_id: 'alb1',
+      genre_fusion_note: 'Nota',
+      critical_acclaim: 26,
+      critical_note: 'Aclamado',
+      critical_sources: 'Pitchfork 8.4',
+      contemporaneity_note: '2024',
+      novelty_note: 'Novo',
+      album_briefing: 'Briefing',
+      artist_briefing: 'Artista',
+      profile_connection: 'Conexao',
+      alternatives: [
+        { album_id: 'alb2', critical_acclaim: 24, critical_sources: 'RYM', rationale: 'R1', mini_briefing: 'M1' },
+        { album_id: 'alb3', critical_acclaim: 25, critical_sources: 'AOTY', rationale: 'R2', mini_briefing: 'M2' },
+      ],
+    };
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const match = urlStr.match(/\/models\/([^/:]+):/);
+      const model = match ? decodeURIComponent(match[1]) : 'unknown';
+      calledModels.push(model);
+
+      if (model === 'gemini-3.8-flash') {
+        return new Response('quota exceeded', { status: 429 });
+      }
+      return new Response(
+        JSON.stringify({
+          candidates: [{ content: { parts: [{ text: JSON.stringify(sampleCuration) }] } }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    });
+
+    const first = await curateWithGemini(env, profile, finalists);
+    expect(first?.main_album_id).toBe('alb1');
+    expect(calledModels).toEqual(['gemini-3.8-flash', 'gemini-3.6-flash']);
+
+    // Second call skips cooled-down gemini-3.8-flash and starts directly on gemini-3.6-flash
+    const second = await curateWithGemini(env, profile, finalists);
+    expect(second?.main_album_id).toBe('alb1');
+    expect(calledModels).toEqual(['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.6-flash']);
+  });
+
+  it('falls back all the way to gemini-3.5-flash-lite in curateWithGemini without tripping outage breaker', async () => {
+    resetGeminiStatusForTests();
+    const env = { GEMINI_API_KEY: 'test-key' };
+    const profile = makeOAuthProfile();
+    const finalists = [
+      makeFinalist('alb1', 'Artist A', 'Album 1', 2024, 66),
+      makeFinalist('alb2', 'Artist B', 'Album 2', 2025, 63),
+      makeFinalist('alb3', 'Artist C', 'Classic 1995', 1995, 55),
+    ];
+
+    const calledModels: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const match = urlStr.match(/\/models\/([^/:]+):/);
+      const model = match ? decodeURIComponent(match[1]) : 'unknown';
+      calledModels.push(model);
+
+      if (model === 'gemini-3.8-flash' || model === 'gemini-3.6-flash') {
+        return new Response('quota exceeded', { status: 429 });
+      }
+      if (urlStr.includes(':countTokens')) {
+        return new Response(JSON.stringify({ totalTokens: 1 }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      main_album_id: 'alb1',
+                      genre_fusion_note: 'Nota',
+                      critical_acclaim: 26,
+                      critical_note: 'Aclamado',
+                      critical_sources: 'RYM',
+                      contemporaneity_note: '2024',
+                      novelty_note: 'Novo',
+                      album_briefing: 'Briefing',
+                      artist_briefing: 'Artista',
+                      profile_connection: 'Conexao',
+                      alternatives: [
+                        { album_id: 'alb2', critical_acclaim: 24, critical_sources: 'RYM', rationale: 'R1', mini_briefing: 'M1' },
+                        { album_id: 'alb3', critical_acclaim: 25, critical_sources: 'AOTY', rationale: 'R2', mini_briefing: 'M2' },
+                      ],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    });
+
+    const res = await curateWithGemini(env, profile, finalists);
+    expect(res?.main_album_id).toBe('alb1');
+    expect(calledModels).toEqual(['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite']);
+
+    // Global outage breaker stays un-tripped and checkGeminiAvailability probes Flash Lite first
+    const status = await checkGeminiAvailability(env);
+    expect(status).toEqual({ available: true });
+    expect(calledModels[calledModels.length - 1]).toBe('gemini-3.5-flash-lite');
+  });
+
+  it('calls gemini-3.5-flash-lite first in proposeAcclaimedAlbumsWithGemini', async () => {
+    resetGeminiStatusForTests();
+    const env = { GEMINI_API_KEY: 'test-key' };
+    const profile = makeOAuthProfile();
+
+    const calledModels: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const match = urlStr.match(/\/models\/([^/:]+):/);
+      const model = match ? decodeURIComponent(match[1]) : 'unknown';
+      calledModels.push(model);
+
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      inferred_7d_genres: ['nu-jazz'],
+                      inferred_long_term_genres: ['art rock'],
+                      proposals: [{ artist: 'Nala Sinephro', title: 'Endlessness', year: 2024 }],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    });
+
+    const proposed = await proposeAcclaimedAlbumsWithGemini(env, profile);
+    expect(proposed.proposals).toHaveLength(1);
+    expect(calledModels).toEqual(['gemini-3.5-flash-lite']);
   });
 });

@@ -74,7 +74,7 @@ export const RecommendationDetail: React.FC<RecommendationDetailProps> = ({
   const genreMax = isLegacyRubric ? 35 : 40;
   const contempMax = isLegacyRubric ? 20 : 15;
 
-  // Sync editorial-bento height to hero-shell and alt-card row heights on desktop (matching save_recommendation.py)
+  // Sync editorial-bento height to hero-shell and alt-card row heights on desktop
   useEffect(() => {
     let raf = 0;
     const syncLayoutNow = () => {

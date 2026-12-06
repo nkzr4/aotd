@@ -1,119 +1,152 @@
-# Album of the Day (`aotd`)
+# Álbum do Dia (AOTD)
 
-Skill do workspace para sugerir diariamente um **Álbum do Dia** (e 2 sugestões alternativas de alta pontuação) com base no seu perfil do Spotify e pesquisa de avaliação crítica/comunitária.
+**Web App / PWA editorial de curadoria musical personalizada via Spotify**, com micro-proxy em **Cloudflare Workers** e geração diária via **Gemini API** — operando **100% em nível gratuito (custo R$ 0)**.
 
-## Estrutura
+🌐 **Aplicação em produção:** https://nkzr4.github.io/aotd/
 
-- `.agents/skills/aotd/SKILL.md`: fluxo completo da skill `aotd`
-- `.agents/skills/aotd/references/scoring_rubric.md`: critérios e pesos de pontuação (0–100)
-- `.agents/skills/aotd/references/spotify_setup.md`: passo a passo para configurar o app OAuth no Spotify Developer Dashboard
-- `.agents/skills/aotd/scripts/`: scripts Python (apenas biblioteca padrão) para autenticação OAuth, coleta de perfil/candidatos, busca pontual e persistência
-- `data/history.json`: histórico local das recomendações feitas para evitar repetições
-- `recommendations/`: arquivo HTML responsivo gerado para cada dia (`YYYY-MM-DD.html`)
-
-## Configuração Rápida
-
-1. Copie `.env.example` para `.env` e preencha `SPOTIFY_CLIENT_ID` (e opcionalmente `SPOTIFY_CLIENT_SECRET`):
-   ```bash
-   cp .env.example .env
-   ```
-2. Siga as instruções em [.agents/skills/aotd/references/spotify_setup.md](.agents/skills/aotd/references/spotify_setup.md) para criar o app no Spotify Developer Dashboard com Redirect URI `http://127.0.0.1:8888/callback`.
-3. Execute a autenticação OAuth somente-leitura:
-   ```bash
-   python3 .agents/skills/aotd/scripts/auth.py
-   ```
-4. Peça ao agente no chat: **"Me sugira o álbum do dia usando a skill aotd"**.
+> [!NOTE]
+> Stack completa: **React 19 + TypeScript + Vite (PWA)** no GitHub Pages · **Cloudflare Workers + KV** como micro-proxy serverless · **Spotify OAuth 2.0 + PKCE** · **Gemini API (roteamento híbrido Free Tier)** · **Playwright + Nodemailer** na fila automática da allowlist.
 
 ---
 
-## Web App / PWA + Micro-Proxy Gratuito (Custo R$ 0)
+## Visão Geral & Recursos
 
-A pasta `web/` traz a versão web editorial e instalável (PWA) do **Álbum do Dia**, conectada exclusivamente via **Spotify OAuth 2.0 + PKCE** e respaldada por um micro-proxy em `worker/` (**Cloudflare Workers Free Tier**) + **Gemini API Free Tier**:
+- **Conexão segura via Spotify OAuth 2.0 + PKCE:** autenticação diretamente no navegador, sem armazenar `CLIENT_SECRET` no servidor e com troca rápida de conta (`show_dialog=true`) ao desconectar.
+- **Análise dos últimos 7 dias ativos de escuta:** considera os últimos 7 dias com atividade real no Spotify (mesmo não consecutivos), filtra faixas isoladas/ruído e combina o momento recente com o histórico de longo prazo (**peso 60/40**).
+- **Roteamento híbrido no Gemini Free Tier:**
+  - **Descoberta de candidatos (Etapa A / *deep cuts*):** `gemini-3.5-flash-lite` (500 RPD / 15 RPM) propõe álbuns de estúdio reais e aclamados, validados e filtrados estritamente na API do Spotify (sem EPs, coletâneas, *live*, singles ou discos já ouvidos).
+  - **Curadoria editorial em PT-BR (Etapa B):** prioriza `gemini-3.8-flash` (20 RPD) → `gemini-3.6-flash` (20 RPD) → `gemini-3.5-flash-lite` (500 RPD), com cooldown automático por modelo em respostas HTTP `429`/`404`.
+- **Experiência PWA & Editorial:** capa 3D interativa com lightbox, player oficial do Spotify (`352px`), seção *Outros Álbuns do Artista*, **exportação de card visual para Instagram Stories**, histórico sincronizado em nuvem (**Cloudflare KV**) + cache local (`localStorage`) e trava diária pelo fuso horário local com reuso no mesmo dia sem gasto extra de tokens.
+- **Fila automática da Allowlist:** contorna o limite de 5 contas do *Development Mode* do Spotify Developer Dashboard com rotação FIFO automatizada (`5 min` no ciclo completo ou `~20s` em *fast-track* quando há vaga), controle de limite diário do Spotify (5 adições/dia com reset à meia-noite) e notificação opcional por e-mail via **Gmail SMTP**.
 
-- **Fluxo único no Gate via Spotify OAuth PKCE:** o usuário conecta sua conta (proprietário + até 4 contas na allowlist do Spotify Developer Dashboard em Development Mode) antes do botão **"Qual o álbum do dia?"** ficar disponível.
-- **Trava diária + reuso sem gasto extra:** cada conta pode gerar 1 recomendação inédita por dia (`YYYY-MM-DD`). Caso exclua a recomendação do dia no histórico e clique novamente no Gate no mesmo dia, o app restaura o resultado da primeira busca sem gastar tokens Gemini nem chamadas extras ao Spotify; em dias seguintes ou com o histórico vazio, a nova curadoria começa sem exclusões prévias.
-- **Players do Spotify + Curadoria em PT-BR:** o Worker busca candidatos inéditos no Spotify (analisando os últimos 7 dias ativos de escuta com filtro de afinidade real por gênero), aplica a rubrica 40/30/15/15 com `gemini-flash-latest` (failover automático), preenche players oficiais de 352px, capas em 3D e *Outros Álbuns do Artista*.
-- **Histórico navegável local:** salvo no `localStorage`, acessível pelo rodapé do Gate e pelo cabeçalho das recomendações.
+---
 
-### 1. Subir o Micro-Proxy (Cloudflare Workers — R$ 0)
+## Rubrica Editorial (0–100 pontos)
 
-Como a autenticação PKCE do Spotify acontece diretamente no navegador, o **único segredo** necessário no Cloudflare Worker é a sua `GEMINI_API_KEY`.
+Cada recomendação (#1 Álbum do Dia + 2 alternativas de artistas distintos) é avaliada em quatro eixos:
+
+| Critério | Peso | O que avalia |
+| :--- | :---: | :--- |
+| **Afinidade & Fusão de Gêneros** | **0–40** | Conexão entre os gêneros dominantes dos últimos 7 dias ativos (60%) e o histórico de longo prazo (40%). |
+| **Aclamação Crítica** | **0–30** | Recepção consensual em fontes como *Rate Your Music*, *Album of the Year*, *Metacritic* e *Pitchfork*. |
+| **Contemporaneidade** | **0–15** | Prioridade para lançamentos recentes e dos últimos 5–10 anos, mantendo espaço para clássicos essenciais. |
+| **Novidade** | **0–15** | Descoberta genuína de artistas inéditos ou discos ainda não explorados pelo usuário no Spotify. |
+
+---
+
+## Arquitetura do Projeto
+
+```text
+album-of-the-day/
+├── web/                         # Frontend React 19 + TypeScript + Vite (PWA / GitHub Pages)
+│   ├── public/                  # manifest.webmanifest, sw.js e ícones PWA
+│   └── src/
+│       ├── components/          # Gate, Reveal, Capa 3D, Player, Histórico, AllowlistModal, Stories
+│       ├── engine/              # Normalização de dados para UI
+│       └── services/            # OAuth PKCE, cliente da API, storage local e renderizador de Stories
+├── worker/                      # Micro-proxy Cloudflare Workers + KV (aotd-api)
+│   ├── src/
+│   │   ├── index.ts             # Roteador HTTP, CORS, trava diária, histórico em nuvem e /api/cover
+│   │   ├── spotify.ts           # Perfil de 7 dias ativos, filtragem de ruído e lookup de finalistas
+│   │   ├── gemini.ts            # Roteamento híbrido (3.5-flash-lite / 3.8-flash / 3.6-flash) + validador
+│   │   ├── allowlist.ts         # Estado da fila, heartbeats do daemon e cota diária de 5 adições
+│   │   └── fallback.ts          # Curadoria determinística caso o Gemini esteja indisponível
+│   └── wrangler.toml
+├── allowlist-daemon/            # Automação local opcional para o User Management do Spotify
+│   ├── scripts/                 # Instalador/desinstalador systemd --user
+│   └── src/                     # Playwright Chromium, scheduler FIFO, cliente Worker e Gmail SMTP
+└── .github/workflows/
+    └── deploy-pages.yml         # CI/CD: testes, build de produção e publicação no GitHub Pages
+```
+
+---
+
+## Desenvolvimento Local
+
+### 1. Subir o Micro-Proxy (`worker/`)
+
+Como o fluxo PKCE do Spotify acontece diretamente no navegador, os segredos do Worker são apenas `GEMINI_API_KEY` e `ALLOWLIST_ADMIN_TOKEN` (este último para o daemon da allowlist).
 
 ```bash
 cd worker
 npm install
-cp .dev.vars.example .dev.vars   # preencha GEMINI_API_KEY e ALLOWED_ORIGINS
+cp .dev.vars.example .dev.vars   # preencha GEMINI_API_KEY, ALLOWED_ORIGINS e ALLOWLIST_ADMIN_TOKEN
 npm test && npm run typecheck
-npm run dev                      # local em http://127.0.0.1:8787
+npm run dev                      # API local em http://127.0.0.1:8787
 ```
 
-Para publicar gratuitamente na nuvem Cloudflare (defina `ALLOWED_ORIGINS` com a origem exata do seu GitHub Pages antes do deploy, ex.: `https://<seu-usuario>.github.io`):
+### 2. Rodar o Web App (`web/`)
+
+```bash
+cd web
+npm install
+cp .env.example .env             # defina VITE_API_BASE_URL=http://127.0.0.1:8787 e VITE_SPOTIFY_CLIENT_ID
+npm test && npm run build
+npm run dev
+```
+
+---
+
+## Deploy Gratuito (Custo R$ 0)
+
+### 1. Configurar o Spotify Developer Dashboard
+
+1. Crie um app no [Spotify Developer Dashboard](https://developer.spotify.com/dashboard).
+2. Em **Redirect URIs**, adicione a URL do GitHub Pages (ex.: `https://<seu-usuario>.github.io/aotd/`) e, se for testar localmente, `http://127.0.0.1:5173/`.
+3. Copie o **Client ID** gerado.
+
+### 2. Publicar o Micro-Proxy na Cloudflare (`worker/`)
+
+Garanta que `ALLOWED_ORIGINS` em [`worker/wrangler.toml`](worker/wrangler.toml) aponte para a origem do seu GitHub Pages (ex.: `https://<seu-usuario>.github.io`) e que o namespace KV `AOTD_STORE` esteja configurado:
 
 ```bash
 cd worker
 npx wrangler login
 npx wrangler secret put GEMINI_API_KEY
+npx wrangler secret put ALLOWLIST_ADMIN_TOKEN
 npx wrangler deploy
 ```
 
-### 2. Rodar o Front localmente (`web/`)
+### 3. Publicar o Frontend no GitHub Pages
 
-```bash
-cd web
-npm install
-cp .env.example .env             # preencha VITE_API_BASE_URL=http://127.0.0.1:8787 e VITE_SPOTIFY_CLIENT_ID
-npm test && npm run build
-npm run dev
-```
-
-### 3. Publicar gratuitamente no GitHub Pages
-
-1. No Spotify Developer Dashboard, adicione a URL final do GitHub Pages nas **Redirect URIs** (ex.: `https://<seu-usuario>.github.io/album-of-the-day/`).
-2. Suba o repositório para o GitHub na branch `main`.
-3. Em **Settings → Secrets and variables → Actions → Variables**, adicione `VITE_API_BASE_URL` (URL do seu Worker) e `VITE_SPOTIFY_CLIENT_ID`.
-4. Em **Settings → Pages → Build and deployment → Source**, selecione **GitHub Actions**. O workflow [.github/workflows/deploy-pages.yml](.github/workflows/deploy-pages.yml) testa, compila e publica `web/dist/` automaticamente.
+1. Suba o repositório para a branch `main` no GitHub.
+2. Em **Settings → Secrets and variables → Actions → Variables**, crie:
+   - `VITE_API_BASE_URL`: URL pública do seu Cloudflare Worker (ex.: `https://aotd-api.<subdominio>.workers.dev`)
+   - `VITE_SPOTIFY_CLIENT_ID`: Client ID do seu app no Spotify
+3. Em **Settings → Pages → Build and deployment → Source**, selecione **GitHub Actions**.
+4. Cada push na `main` executa [`deploy-pages.yml`](.github/workflows/deploy-pages.yml), rodando os testes, compilando `web/dist/` e publicando no GitHub Pages.
 
 ---
 
 ## Fila Automática da Allowlist (`allowlist-daemon/`)
 
-Quando um usuário tenta se conectar via Spotify OAuth e recebe erro `403` (conta fora das 5 vagas do *Development Mode*), o site abre automaticamente um formulário para entrar na fila da allowlist com nome e e-mail do Spotify.
+Quando um usuário tenta conectar uma conta que ainda não está entre as 5 vagas do *Development Mode* (erro `403`), o app exibe automaticamente o fluxo da fila da allowlist com nome e e-mail do Spotify.
 
-- **Daemon online (ciclo de 5 minutos por vaga):** quando há 5 usuários no *User Management*, aos `4:00` o daemon local (Chromium via `playwright-core` com perfil persistente) remove o usuário #1 elegível (respeitando `PROTECTED_EMAILS`), aos `4:40` adiciona o próximo da fila e aos `5:00` libera o acesso. Se houver menos de 5 usuários, adiciona imediatamente (~20s).
-- **Daemon offline (notificação por e-mail):** se o daemon local não estiver rodando ou a sessão do Spotify for Developers expirar, o site avisa o usuário e o daemon envia um e-mail via **Gmail SMTP (Senha de App)** assim que a conta for adicionada.
+- **Daemon online:** quando há 5 usuários cadastrados, o daemon remove o usuário #1 elegível aos `4:00` (respeitando `PROTECTED_EMAILS`), adiciona o próximo da fila aos `4:40` e libera o acesso aos `5:00` com recarregamento limpo. Se houver vaga livre (`< 5`), conclui em *fast-track* (`~20s`).
+- **Limite diário do Spotify (24h):** respeita o teto de 5 adições diárias imposto pelo Spotify Developer Dashboard, informando o horário de reset caso o limite do dia já tenha sido atingido.
+- **Notificação por e-mail:** envia aviso opcional ao usuário (e alerta ao administrador caso a sessão do Spotify expire) via **Gmail SMTP com Senha de App**.
 
-### Configuração do Worker (`worker/`)
-
-Defina o segredo compartilhado entre o Worker e o daemon local:
+### Configuração e execução local
 
 ```bash
-cd worker
-npx wrangler secret put ALLOWLIST_ADMIN_TOKEN
+cd allowlist-daemon
+npm install
+cp .env.example .env
 ```
 
-### Configuração do Daemon Local (`allowlist-daemon/`)
+Preencha no `.env` os campos `API_BASE_URL`, `ALLOWLIST_ADMIN_TOKEN` (idêntico ao secret do Worker), `SPOTIFY_CLIENT_ID`, `PROTECTED_EMAILS`, `SITE_URL`, `GMAIL_USER`, `GMAIL_APP_PASSWORD` e `ADMIN_ALERT_EMAIL`.
 
-1. Instale as dependências e crie o `.env`:
-   ```bash
-   cd allowlist-daemon
-   npm install
-   cp .env.example .env
-   ```
-2. Preencha no `.env`:
-   - `API_BASE_URL` e `ALLOWLIST_ADMIN_TOKEN` (igual ao segredo do Worker)
-   - `SPOTIFY_CLIENT_ID` (e opcionalmente `PROTECTED_EMAILS=seu@email.com`)
-   - `GMAIL_USER`, `GMAIL_APP_PASSWORD` (Senha de App da conta Google) e `ADMIN_ALERT_EMAIL`
-3. Faça login uma vez no Spotify for Developers (abre o Chromium visível):
+1. Autentique o perfil persistente do Chromium no Spotify for Developers (execução única ou após expiração de sessão):
    ```bash
    npm run allowlist:login
    ```
-4. Valide os seletores da página *User Management* (somente leitura):
+2. Valide os seletores da página *User Management* (somente leitura):
    ```bash
    npm run allowlist:inspect
    ```
-5. Rode em segundo plano pelo terminal ou instale o serviço opcional `systemd --user`:
+3. Inicie o daemon manualmente ou instale como serviço `systemd --user`:
    ```bash
    npm start
-   # ou, para iniciar automaticamente com o sistema:
+   # ou para rodar automaticamente em segundo plano:
    npm run service:install
    ```

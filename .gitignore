@@ -1,11 +1,3 @@
-.env
-.env.*
-!.env.example
-.spotify_token.json
-data/
-recommendations/
-__pycache__/
-*.pyc
 *.tsbuildinfo
 .DS_Store
 web/node_modules/
