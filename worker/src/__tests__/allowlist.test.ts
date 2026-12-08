@@ -2,6 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   ALLOWLIST_DAEMON_KV_KEY,
   ALLOWLIST_KV_KEY,
+  CLOUD_BOOT_OVERHEAD_MS,
+  CLOUD_DISPATCH_DEBOUNCE_MS,
+  CLOUD_REDISPATCH_STALE_MS,
   CYCLE_DURATION_MS,
   DAILY_ADD_LIMIT,
   DAEMON_OFFLINE_THRESHOLD_MS,
@@ -818,5 +821,268 @@ describe('allowlist waitlist worker routes', () => {
       )
     ).json();
     expect(claimPaused).toMatchObject({ entry: null, dailyLimitReached: true });
+  });
+
+  it('supports GitHub Actions cloud dispatch mode: online without heartbeat, dispatches via waitUntil, absorbs 90s cold start, self-heals stale tickets, and pauses on session_expired', async () => {
+    const { kv } = createTrackedKv();
+    const env: Env = {
+      ...makeEnv(kv),
+      GITHUB_DISPATCH_TOKEN: 'ghp_test_token',
+      GITHUB_REPO: 'nkzr4/aotd',
+      GITHUB_WORKFLOW_FILE: 'allowlist-runner.yml',
+      GITHUB_WORKFLOW_REF: 'main',
+    };
+
+    const fetchMock = vi.fn(async () => new Response(null, { status: 204 }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    // 1. Even with zero prior heartbeats, cloud dispatch mode reports daemonOnline: true
+    const statusInitial = await (
+      await handleRequest(makeReq('/api/allowlist/status', { ip: '9.9.9.1' }), env)
+    ).json();
+    expect(statusInitial).toMatchObject({ daemonOnline: true, queueLength: 0 });
+
+    // 2. Submitting a request dispatches GitHub Actions via ctx.waitUntil
+    const waitUntilPromises: Promise<unknown>[] = [];
+    const mockCtx = {
+      waitUntil: (p: Promise<unknown>) => {
+        waitUntilPromises.push(p);
+      },
+      passThroughOnException: () => undefined,
+    } as unknown as ExecutionContext;
+
+    const req1Res = await handleRequest(
+      makeReq('/api/allowlist/request', {
+        method: 'POST',
+        ip: '9.9.9.1',
+        body: { name: 'Ana Cloud', email: 'ana.cloud@example.com' },
+      }),
+      env,
+      mockCtx
+    );
+    expect(req1Res.status).toBe(201);
+    const body1 = (await req1Res.json()) as { ticket: any };
+    expect(body1.ticket.daemonOnline).toBe(true);
+    expect(body1.ticket.notifyByEmail).toBe(false);
+    expect(waitUntilPromises).toHaveLength(1);
+    await Promise.all(waitUntilPromises);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledWith(
+      'https://api.github.com/repos/nkzr4/aotd/actions/workflows/allowlist-runner.yml/dispatches',
+      expect.objectContaining({
+        method: 'POST',
+        headers: expect.objectContaining({
+          Authorization: 'Bearer ghp_test_token',
+        }),
+        body: JSON.stringify({ ref: 'main' }),
+      })
+    );
+
+    // 3. Second request within debounce window (45s) does NOT spam GitHub API
+    vi.advanceTimersByTime(10_000);
+    const req2Res = await handleRequest(
+      makeReq('/api/allowlist/request', {
+        method: 'POST',
+        ip: '9.9.9.2',
+        body: { name: 'Bruno Cloud', email: 'bruno.cloud@example.com' },
+      }),
+      env
+    );
+    expect(req2Res.status).toBe(201);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // 4. After 90s cold start (<= 150s), claim STILL anchors 5-min full rotation to createdAt
+    vi.advanceTimersByTime(80_000); // total 90s since Ana's createdAt
+    const claim1 = (await (
+      await handleRequest(
+        makeReq('/api/allowlist/daemon/claim', {
+          method: 'POST',
+          token: 'secret-admin-token',
+          body: { allowlistCount: 5 },
+        }),
+        env
+      )
+    ).json()) as { entry: any };
+    expect(claim1.entry.startedAt).toBe(body1.ticket.createdAt);
+    expect(Date.parse(claim1.entry.readyAt) - Date.parse(body1.ticket.createdAt)).toBe(
+      CYCLE_DURATION_MS
+    );
+
+    // 5. Free slot (< 5) adds ~60s cloud boot overhead while queued
+    vi.advanceTimersByTime(CLOUD_DISPATCH_DEBOUNCE_MS);
+    await handleRequest(
+      makeReq('/api/allowlist/daemon/progress', {
+        method: 'POST',
+        token: 'secret-admin-token',
+        body: { id: body1.ticket.id, status: 'ready', allowlistCount: 3 },
+      }),
+      env
+    );
+    const body2Ticket = (await req2Res.json()) as { ticket: any };
+    await handleRequest(
+      makeReq('/api/allowlist/daemon/progress', {
+        method: 'POST',
+        token: 'secret-admin-token',
+        body: { id: body2Ticket.ticket.id, status: 'ready', allowlistCount: 3 },
+      }),
+      env
+    );
+
+    // Advance past runner-warm window so runner is cold again
+    vi.advanceTimersByTime(CLOUD_REDISPATCH_STALE_MS + 10_000);
+    const req3Res = await handleRequest(
+      makeReq('/api/allowlist/request', {
+        method: 'POST',
+        ip: '9.9.9.3',
+        body: { name: 'Carla Fast', email: 'carla.fast@example.com' },
+      }),
+      env
+    );
+    const body3 = (await req3Res.json()) as { ticket: any };
+    expect(body3.ticket.fastTrack).toBe(true);
+    const expectedMs =
+      Date.parse(body3.ticket.estimatedReadyAt) - Date.parse(body3.ticket.createdAt);
+    expect(expectedMs).toBe(FAST_TRACK_MS + CLOUD_BOOT_OVERHEAD_MS);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // 6. Self-healing re-dispatch on ticket poll if still queued after >120s
+    vi.advanceTimersByTime(CLOUD_REDISPATCH_STALE_MS + 5_000);
+    await handleRequest(
+      makeReq(`/api/allowlist/ticket/${body3.ticket.id}`, { ip: '9.9.9.3' }),
+      env
+    );
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+
+    // 7. session_expired heartbeat pauses cloud mode & skips dispatches until recovered
+    await handleRequest(
+      makeReq('/api/allowlist/daemon/heartbeat', {
+        method: 'POST',
+        token: 'secret-admin-token',
+        body: { online: false, reason: 'session_expired' },
+      }),
+      env
+    );
+
+    const statusExpired = await (
+      await handleRequest(makeReq('/api/allowlist/status', { ip: '9.9.9.4' }), env)
+    ).json();
+    expect(statusExpired).toMatchObject({ daemonOnline: false });
+
+    const pollExpired = await (
+      await handleRequest(
+        makeReq('/api/allowlist/daemon/poll', { token: 'secret-admin-token' }),
+        env
+      )
+    ).json();
+    expect(pollExpired).toMatchObject({ sessionExpired: true });
+
+    vi.advanceTimersByTime(CLOUD_DISPATCH_DEBOUNCE_MS + 5_000);
+    const req4Res = await handleRequest(
+      makeReq('/api/allowlist/request', {
+        method: 'POST',
+        ip: '9.9.9.4',
+        body: { name: 'Diego Offline', email: 'diego.offline@example.com' },
+      }),
+      env
+    );
+    const body4 = (await req4Res.json()) as { ticket: any };
+    expect(body4.ticket.daemonOnline).toBe(false);
+    expect(body4.ticket.notifyByEmail).toBe(true);
+    expect(fetchMock).toHaveBeenCalledTimes(3); // no dispatch while session_expired
+
+    // Healthy heartbeat restores cloud mode
+    await handleRequest(
+      makeReq('/api/allowlist/daemon/heartbeat', {
+        method: 'POST',
+        token: 'secret-admin-token',
+        body: { online: true, allowlistCount: 3 },
+      }),
+      env
+    );
+    const statusRecovered = await (
+      await handleRequest(makeReq('/api/allowlist/status', { ip: '9.9.9.4' }), env)
+    ).json();
+    expect(statusRecovered).toMatchObject({ daemonOnline: true });
+  });
+
+  it('prevents concurrent duplicate claims while runner is active and self-heals stuck processing entries', async () => {
+    const { kv } = createTrackedKv();
+    const env: Env = {
+      ...makeEnv(kv),
+      GITHUB_DISPATCH_TOKEN: 'ghp_test_token',
+      GITHUB_REPO: 'nkzr4/album-of-the-day',
+    };
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(new Response(null, { status: 204 }));
+
+    // Runner online heartbeat + user joins queue
+    await handleRequest(
+      makeReq('/api/allowlist/daemon/heartbeat', {
+        method: 'POST',
+        token: 'secret-admin-token',
+        body: { online: true, allowlistCount: 5 },
+      }),
+      env
+    );
+    const reqRes = await handleRequest(
+      makeReq('/api/allowlist/request', {
+        method: 'POST',
+        ip: '10.0.0.1',
+        body: { name: 'Lucas Costa', email: 'lucas@example.com' },
+      }),
+      env
+    );
+    const { ticket } = (await reqRes.json()) as { ticket: { id: string } };
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // First runner claims head -> transitions to processing
+    const claim1 = await (
+      await handleRequest(
+        makeReq('/api/allowlist/daemon/claim', {
+          method: 'POST',
+          token: 'secret-admin-token',
+          body: { allowlistCount: 5 },
+        }),
+        env
+      )
+    ).json() as { entry: { id: string; status: string } | null };
+    expect(claim1.entry?.id).toBe(ticket.id);
+    expect(claim1.entry?.status).toBe('processing');
+
+    // Second concurrent runner calls claim 10s later while Runner 1 is still recently active -> rejected
+    vi.advanceTimersByTime(10_000);
+    const claim2 = await (
+      await handleRequest(
+        makeReq('/api/allowlist/daemon/claim', {
+          method: 'POST',
+          token: 'secret-admin-token',
+          body: { allowlistCount: 5 },
+        }),
+        env
+      )
+    ).json() as { entry: unknown; alreadyClaimed?: boolean };
+    expect(claim2.entry).toBeNull();
+    expect(claim2.alreadyClaimed).toBe(true);
+
+    // Runner 1 crashes/goes silent past CLOUD_REDISPATCH_STALE_MS -> ticket poll triggers self-heal dispatch
+    vi.advanceTimersByTime(CLOUD_REDISPATCH_STALE_MS + 5_000);
+    await handleRequest(makeReq(`/api/allowlist/ticket/${ticket.id}`, { ip: '10.0.0.1' }), env);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+
+    // New runner can now reclaim the stale processing entry
+    const claim3 = await (
+      await handleRequest(
+        makeReq('/api/allowlist/daemon/claim', {
+          method: 'POST',
+          token: 'secret-admin-token',
+          body: { allowlistCount: 5 },
+        }),
+        env
+      )
+    ).json() as { entry: { id: string; notifyByEmail: boolean } | null };
+    expect(claim3.entry?.id).toBe(ticket.id);
+    expect(claim3.entry?.notifyByEmail).toBe(true);
   });
 });

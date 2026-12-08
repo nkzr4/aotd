@@ -1,4 +1,11 @@
-import { BrowserContext, Locator, Page, chromium } from 'playwright-core';
+import {
+  Browser,
+  BrowserContext,
+  BrowserContextOptions,
+  Locator,
+  Page,
+  chromium,
+} from 'playwright-core';
 
 export class SessionExpiredError extends Error {
   constructor(message = 'Sessão do Spotify for Developers expirada ou não autenticada.') {
@@ -40,41 +47,66 @@ const EMAIL_IN_TEXT = /([a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})/i;
 
 export class SpotifyDashboardController implements DashboardController {
   private readonly dashboardUsersUrl: string;
-  private readonly executablePath: string;
+  private readonly executablePath?: string;
   private readonly profileDir: string;
+  private readonly storageState?: BrowserContextOptions['storageState'];
   private readonly headless: boolean;
   private readonly protectedEmails: Set<string>;
+  private browser: Browser | null = null;
   private context: BrowserContext | null = null;
   private page: Page | null = null;
 
   constructor(options: {
     dashboardUsersUrl: string;
-    executablePath: string;
+    executablePath?: string;
     profileDir: string;
+    storageState?: BrowserContextOptions['storageState'];
     headless: boolean;
     protectedEmails?: Set<string>;
   }) {
     this.dashboardUsersUrl = options.dashboardUsersUrl;
-    this.executablePath = options.executablePath;
+    this.executablePath = options.executablePath?.trim() || undefined;
     this.profileDir = options.profileDir;
+    this.storageState = options.storageState;
     this.headless = options.headless;
     this.protectedEmails = options.protectedEmails ?? new Set();
   }
 
   private async ensurePage(): Promise<Page> {
     if (!this.context) {
-      this.context = await chromium.launchPersistentContext(this.profileDir, {
-        executablePath: this.executablePath,
-        headless: this.headless,
-        viewport: { width: 1280, height: 900 },
-        args: ['--no-sandbox', '--disable-blink-features=AutomationControlled'],
-      });
+      const commonLaunchArgs = ['--no-sandbox', '--disable-blink-features=AutomationControlled'];
+      if (this.storageState) {
+        this.browser = await chromium.launch({
+          ...(this.executablePath ? { executablePath: this.executablePath } : {}),
+          headless: this.headless,
+          args: commonLaunchArgs,
+        });
+        this.context = await this.browser.newContext({
+          storageState: this.storageState,
+          viewport: { width: 1280, height: 900 },
+        });
+      } else {
+        this.context = await chromium.launchPersistentContext(this.profileDir, {
+          ...(this.executablePath ? { executablePath: this.executablePath } : {}),
+          headless: this.headless,
+          viewport: { width: 1280, height: 900 },
+          args: commonLaunchArgs,
+        });
+      }
     }
     if (!this.page || this.page.isClosed()) {
       const existing = this.context.pages();
       this.page = existing[0] ?? (await this.context.newPage());
     }
     return this.page;
+  }
+
+  async exportStorageState(): Promise<Awaited<ReturnType<BrowserContext['storageState']>>> {
+    await this.ensurePage();
+    if (!this.context) {
+      throw new Error('Contexto do navegador não inicializado para exportar sessão.');
+    }
+    return this.context.storageState();
   }
 
   async openUsersPage(): Promise<void> {
@@ -326,6 +358,10 @@ export class SpotifyDashboardController implements DashboardController {
       await this.context.close().catch(() => undefined);
       this.context = null;
       this.page = null;
+    }
+    if (this.browser) {
+      await this.browser.close().catch(() => undefined);
+      this.browser = null;
     }
   }
 }

@@ -9,6 +9,9 @@ GEMINI_CURATE_MODEL = "gemini-3.8-flash"
 ALLOWED_ORIGINS = "https://nkzr4.github.io"
 ALLOWLIST_TZ_OFFSET_MINUTES = "-180"
 ALLOWLIST_INITIAL_EXHAUSTED_DATE = "2026-12-05"
+GITHUB_REPO = "nkzr4/aotd"
+GITHUB_WORKFLOW_FILE = "allowlist-runner.yml"
+GITHUB_WORKFLOW_REF = "main"
 
 [[kv_namespaces]]
 binding = "AOTD_STORE"

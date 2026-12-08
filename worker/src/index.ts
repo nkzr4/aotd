@@ -23,6 +23,7 @@ import { DailyRecommendation, Env, RecentPlayEntry, RecommendRequest, SpotifyFin
 
 const RATE_WINDOW_MS = 60_000;
 const RATE_MAX_REQ = 36;
+const POLL_RATE_MAX_REQ = 120;
 const MAX_HISTORY_ITEMS = 120;
 const ALLOWED_COVER_HOSTS = new Set([
   'i.scdn.co',
@@ -31,6 +32,7 @@ const ALLOWED_COVER_HOSTS = new Set([
   'image-cdn-fa.spotifycdn.com',
 ]);
 const ipHits = new Map<string, number[]>();
+const pollIpHits = new Map<string, number[]>();
 const dailyCacheByAccount = new Map<string, DailyRecommendation>();
 const memoryHistoryByAccount = new Map<string, DailyRecommendation[]>();
 const memoryRecentPlaysByAccount = new Map<string, RecentPlayEntry[]>();
@@ -186,15 +188,17 @@ async function saveDailyCache(
   }
 }
 
-function isRateLimited(ip: string): boolean {
+function isRateLimited(ip: string, isReadOnlyPoll = false): boolean {
   const now = Date.now();
-  const hits = (ipHits.get(ip) ?? []).filter((ts) => now - ts < RATE_WINDOW_MS);
-  if (hits.length >= RATE_MAX_REQ) {
-    ipHits.set(ip, hits);
+  const bucket = isReadOnlyPoll ? pollIpHits : ipHits;
+  const maxReq = isReadOnlyPoll ? POLL_RATE_MAX_REQ : RATE_MAX_REQ;
+  const hits = (bucket.get(ip) ?? []).filter((ts) => now - ts < RATE_WINDOW_MS);
+  if (hits.length >= maxReq) {
+    bucket.set(ip, hits);
     return true;
   }
   hits.push(now);
-  ipHits.set(ip, hits);
+  bucket.set(ip, hits);
   return false;
 }
 
@@ -255,7 +259,11 @@ function jsonResponse(
   });
 }
 
-export async function handleRequest(request: Request, env: Env): Promise<Response> {
+export async function handleRequest(
+  request: Request,
+  env: Env,
+  ctx?: ExecutionContext
+): Promise<Response> {
   const cors = buildCorsHeaders(request, env);
 
   if (request.method === 'OPTIONS') {
@@ -329,12 +337,17 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
       env,
       cors,
       clientIp,
-      isOriginAllowed(request, env)
+      isOriginAllowed(request, env),
+      ctx
     );
     if (allowlistRes) return allowlistRes;
   }
 
-  if (isRateLimited(clientIp)) {
+  const isAllowlistReadPoll =
+    request.method === 'GET' &&
+    (path === '/api/allowlist/status' || path.startsWith('/api/allowlist/ticket/'));
+
+  if (isRateLimited(clientIp, isAllowlistReadPoll)) {
     return jsonResponse(
       { error: 'Muitas requisições em sequência. Aguarde alguns segundos.' },
       429,
@@ -348,7 +361,8 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
       env,
       cors,
       clientIp,
-      isOriginAllowed(request, env)
+      isOriginAllowed(request, env),
+      ctx
     );
     if (allowlistRes) return allowlistRes;
   }
@@ -662,7 +676,7 @@ export async function handleRequest(request: Request, env: Env): Promise<Respons
 }
 
 export default {
-  fetch(request: Request, env: Env): Promise<Response> {
-    return handleRequest(request, env);
+  fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+    return handleRequest(request, env, ctx);
   },
 };

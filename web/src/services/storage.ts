@@ -4,6 +4,11 @@ const HISTORY_KEY = 'aotd_history_v1';
 const DAILY_QUOTA_KEY = 'aotd_daily_quota_v1';
 const DAILY_CACHE_KEY = 'aotd_daily_cache_v1';
 export const ALLOWLIST_TICKET_KEY = 'aotd_allowlist_ticket_v1';
+const RECENT_APPROVAL_KEY = 'aotd_recent_allowlist_approval_v1';
+const READY_TICKET_MAX_AGE_MS = 6 * 60 * 60 * 1000;
+const FAILED_TICKET_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const RECENT_APPROVAL_TTL_MS = 3 * 60 * 1000;
+const LOCAL_KV_PROPAGATION_GRACE_MS = 2 * 60 * 1000;
 
 export function getLocalDateIso(now: Date = new Date()): string {
   const year = now.getFullYear();
@@ -161,12 +166,48 @@ export function deleteRecommendation(
   return saveHistoryList(remaining);
 }
 
-export function loadAllowlistTicket(): AllowlistTicketView | null {
+export function clearAccountHistoryAndCache(): void {
+  try {
+    localStorage.removeItem(HISTORY_KEY);
+    localStorage.removeItem(DAILY_CACHE_KEY);
+  } catch {
+    // ignore
+  }
+}
+
+export function mergeRemoteWithRecentLocalHistory(
+  remoteItems: DailyRecommendation[],
+  localItems: DailyRecommendation[],
+  userId: string,
+  nowMs: number = Date.now()
+): DailyRecommendation[] {
+  const remoteIds = new Set(remoteItems.map((item) => item.id));
+  const recentLocalForSameUser = localItems.filter((item) => {
+    if (!item?.id || remoteIds.has(item.id)) return false;
+    if (item.spotifyUserId && userId && item.spotifyUserId !== userId) return false;
+    const generatedMs = Date.parse(item.generatedAt);
+    return Number.isFinite(generatedMs) && nowMs - generatedMs <= LOCAL_KV_PROPAGATION_GRACE_MS;
+  });
+  return saveHistoryList([...recentLocalForSameUser, ...remoteItems]);
+}
+
+export function loadAllowlistTicket(nowMs: number = Date.now()): AllowlistTicketView | null {
   try {
     const raw = localStorage.getItem(ALLOWLIST_TICKET_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as AllowlistTicketView;
     if (!parsed?.id || !parsed?.email || !parsed?.status) return null;
+
+    if (parsed.status === 'ready' || parsed.status === 'failed') {
+      const refIso = parsed.completedAt || parsed.createdAt;
+      const refMs = refIso ? Date.parse(refIso) : Number.NaN;
+      const maxAge =
+        parsed.status === 'ready' ? READY_TICKET_MAX_AGE_MS : FAILED_TICKET_MAX_AGE_MS;
+      if (Number.isFinite(refMs) && nowMs - refMs > maxAge) {
+        localStorage.removeItem(ALLOWLIST_TICKET_KEY);
+        return null;
+      }
+    }
     return parsed;
   } catch {
     return null;
@@ -189,6 +230,53 @@ export function clearAllowlistTicket(): void {
   }
 }
 
+export interface RecentAllowlistApproval {
+  email: string;
+  approvedAt: number;
+}
+
+export function saveRecentAllowlistApproval(email: string, nowMs: number = Date.now()): void {
+  try {
+    const normalized = email.trim().toLowerCase();
+    if (!normalized) return;
+    sessionStorage.setItem(
+      RECENT_APPROVAL_KEY,
+      JSON.stringify({ email: normalized, approvedAt: nowMs } satisfies RecentAllowlistApproval)
+    );
+  } catch {
+    // ignore
+  }
+}
+
+export function getRecentAllowlistApproval(
+  nowMs: number = Date.now()
+): RecentAllowlistApproval | null {
+  try {
+    const raw = sessionStorage.getItem(RECENT_APPROVAL_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as RecentAllowlistApproval;
+    if (!parsed?.email || !Number.isFinite(parsed.approvedAt)) {
+      sessionStorage.removeItem(RECENT_APPROVAL_KEY);
+      return null;
+    }
+    if (nowMs - parsed.approvedAt > RECENT_APPROVAL_TTL_MS) {
+      sessionStorage.removeItem(RECENT_APPROVAL_KEY);
+      return null;
+    }
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function clearRecentAllowlistApproval(): void {
+  try {
+    sessionStorage.removeItem(RECENT_APPROVAL_KEY);
+  } catch {
+    // ignore
+  }
+}
+
 export function resetAllLocalAppState(): void {
   try {
     localStorage.removeItem(HISTORY_KEY);
@@ -198,4 +286,5 @@ export function resetAllLocalAppState(): void {
   } catch {
     // ignore
   }
+  clearRecentAllowlistApproval();
 }

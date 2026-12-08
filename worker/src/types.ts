@@ -8,6 +8,10 @@ export interface Env {
   ALLOWLIST_ADMIN_TOKEN?: string;
   ALLOWLIST_TZ_OFFSET_MINUTES?: string;
   ALLOWLIST_INITIAL_EXHAUSTED_DATE?: string;
+  GITHUB_DISPATCH_TOKEN?: string;
+  GITHUB_REPO?: string;
+  GITHUB_WORKFLOW_FILE?: string;
+  GITHUB_WORKFLOW_REF?: string;
 }
 
 export type AllowlistTicketStatus =
@@ -42,6 +46,7 @@ export interface DaemonHeartbeat {
   lastSeenAt: string | null;
   reason?: string;
   allowlistCount?: number;
+  lastDispatchedAt?: string | null;
 }
 
 export interface AllowlistDailyQuota {

@@ -1,0 +1,142 @@
+name: Allowlist Runner
+
+on:
+  workflow_dispatch:
+    inputs:
+      force_check:
+        description: 'Validar sessão do Spotify e marcar automação online mesmo com a fila vazia'
+        required: false
+        type: boolean
+        default: false
+  schedule:
+    # Safety-net poll every 15 minutes; skips Node/browser completely (~3s) when queue is empty
+    - cron: '*/15 * * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: allowlist-runner
+  cancel-in-progress: false
+
+jobs:
+  process-queue:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Pre-check allowlist queue
+        id: precheck
+        env:
+          API_BASE_URL: ${{ secrets.API_BASE_URL || 'https://aotd-api.nkzr4.workers.dev' }}
+          ALLOWLIST_ADMIN_TOKEN: ${{ secrets.ALLOWLIST_ADMIN_TOKEN }}
+          FORCE_CHECK: ${{ inputs.force_check || 'false' }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ -z "${ALLOWLIST_ADMIN_TOKEN}" ]; then
+            echo "::error::Secret ALLOWLIST_ADMIN_TOKEN não configurado em Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+          if [ "${FORCE_CHECK}" = "true" ]; then
+            echo "force_check=true -> executando validação de sessão e fila."
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          BASE_URL="${API_BASE_URL%/}"
+          RESP="$(curl -fsS --max-time 12 \
+            -H "Authorization: Bearer ${ALLOWLIST_ADMIN_TOKEN}" \
+            "${BASE_URL}/api/allowlist/daemon/poll")"
+
+          HAS_PENDING="$(printf '%s' "${RESP}" | jq -r '.hasPending // false')"
+          SESSION_EXPIRED="$(printf '%s' "${RESP}" | jq -r '.sessionExpired // false')"
+          QUEUE_LEN="$(printf '%s' "${RESP}" | jq -r '.queueLength // 0')"
+
+          echo "Poll -> hasPending=${HAS_PENDING} queueLength=${QUEUE_LEN} sessionExpired=${SESSION_EXPIRED} event=${EVENT_NAME}"
+
+          if [ "${EVENT_NAME}" = "schedule" ] && [ "${SESSION_EXPIRED}" = "true" ]; then
+            echo "Sessão expirada; pulando execução agendada até o Secret SPOTIFY_STORAGE_STATE_B64 ser atualizado."
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "${HAS_PENDING}" = "true" ]; then
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Fila vazia; encerrando sem iniciar navegador."
+            echo "should_run=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout repository
+        if: steps.precheck.outputs.should_run == 'true'
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        if: steps.precheck.outputs.should_run == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: allowlist-daemon/package-lock.json
+
+      - name: Install allowlist-daemon dependencies
+        if: steps.precheck.outputs.should_run == 'true'
+        working-directory: allowlist-daemon
+        run: npm ci
+
+      - name: Detect pre-installed Chrome on runner
+        id: browser
+        if: steps.precheck.outputs.should_run == 'true'
+        run: |
+          if [ -x /usr/bin/google-chrome ]; then
+            echo "Usando /usr/bin/google-chrome pré-instalado no runner."
+            echo "use_system_chrome=true" >> "$GITHUB_OUTPUT"
+            echo "executable_path=/usr/bin/google-chrome" >> "$GITHUB_OUTPUT"
+          else
+            echo "Chrome do sistema não encontrado; usando Chromium gerenciado pelo Playwright."
+            echo "use_system_chrome=false" >> "$GITHUB_OUTPUT"
+            echo "executable_path=" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Cache Playwright Chromium (fallback)
+        id: playwright-cache
+        if: steps.precheck.outputs.should_run == 'true' && steps.browser.outputs.use_system_chrome != 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-${{ hashFiles('allowlist-daemon/package-lock.json') }}
+
+      - name: Install Playwright Chromium (fallback)
+        if: steps.precheck.outputs.should_run == 'true' && steps.browser.outputs.use_system_chrome != 'true'
+        working-directory: allowlist-daemon
+        run: |
+          if [ "${{ steps.playwright-cache.outputs.cache-hit }}" != "true" ]; then
+            npx playwright-core install --with-deps chromium
+          else
+            npx playwright-core install-deps chromium
+          fi
+
+      - name: Run allowlist queue processor
+        if: steps.precheck.outputs.should_run == 'true'
+        working-directory: allowlist-daemon
+        env:
+          API_BASE_URL: ${{ secrets.API_BASE_URL || 'https://aotd-api.nkzr4.workers.dev' }}
+          ALLOWLIST_ADMIN_TOKEN: ${{ secrets.ALLOWLIST_ADMIN_TOKEN }}
+          SPOTIFY_CLIENT_ID: ${{ secrets.SPOTIFY_CLIENT_ID || '93b216dbb8a24b978b1a047d347ddf85' }}
+          SPOTIFY_DASHBOARD_USERS_URL: ${{ secrets.SPOTIFY_DASHBOARD_USERS_URL }}
+          SPOTIFY_STORAGE_STATE_B64: ${{ secrets.SPOTIFY_STORAGE_STATE_B64 }}
+          PROTECTED_EMAILS: ${{ secrets.PROTECTED_EMAILS }}
+          SITE_URL: ${{ secrets.SITE_URL || 'https://nkzr4.github.io/aotd/' }}
+          GMAIL_USER: ${{ secrets.GMAIL_USER }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+          ADMIN_ALERT_EMAIL: ${{ secrets.ADMIN_ALERT_EMAIL }}
+          CHROMIUM_EXECUTABLE_PATH: ${{ steps.browser.outputs.executable_path }}
+          HEADLESS: 'true'
+          FORCE_SESSION_CHECK: ${{ inputs.force_check || 'false' }}
+        run: |
+          if [ -z "${SPOTIFY_STORAGE_STATE_B64}" ]; then
+            echo "::error::Secret SPOTIFY_STORAGE_STATE_B64 não configurado. Rode 'npm run allowlist:login' localmente e copie allowlist-daemon/.session-b64.txt para este Secret."
+            exit 1
+          fi
+          npm run run:once

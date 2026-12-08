@@ -28,11 +28,14 @@ export interface DaemonPollResponse {
   hasPending: boolean;
   activeEntry: AllowlistEntry | null;
   queueLength: number;
+  dailyLimitReached?: boolean;
+  sessionExpired?: boolean;
   daemon: {
     online: boolean;
     lastSeenAt: string | null;
     reason?: string;
     allowlistCount?: number;
+    lastDispatchedAt?: string | null;
   };
 }
 

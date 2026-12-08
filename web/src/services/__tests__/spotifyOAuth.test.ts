@@ -1,10 +1,15 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   clearSpotifyToken,
+  consumeSpotifyOAuthCallback,
+  ensureValidSpotifyToken,
   fetchAndStoreSpotifyUserId,
   generateCodeChallenge,
   generateCodeVerifier,
+  refreshSpotifyToken,
+  resetOAuthCallbackStateForTests,
   SpotifyAllowlistError,
+  SpotifyUnauthorizedError,
   startSpotifyOAuth,
   toBase64Url,
 } from '../spotifyOAuth';
@@ -115,5 +120,123 @@ describe('spotifyOAuth PKCE & allowlist handling', () => {
 
     await expect(fetchAndStoreSpotifyUserId('tok')).rejects.toBeInstanceOf(SpotifyAllowlistError);
     expect(mem.getItem('aotd_spotify_oauth_token_v1')).toBeNull();
+  });
+
+  it('throws SpotifyUnauthorizedError and clears session tokens when Spotify /v1/me returns 401', async () => {
+    const mem = createMemoryStorage();
+    mem.setItem('aotd_spotify_oauth_token_v1', JSON.stringify({ accessToken: 'expired-tok', expiresAt: Date.now() + 60_000 }));
+    vi.stubGlobal('sessionStorage', mem);
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: { status: 401, message: 'The access token expired' } }), { status: 401 })
+    );
+
+    await expect(fetchAndStoreSpotifyUserId('expired-tok')).rejects.toBeInstanceOf(
+      SpotifyUnauthorizedError
+    );
+    expect(mem.getItem('aotd_spotify_oauth_token_v1')).toBeNull();
+  });
+
+  it('recovers PKCE verifier/state from localStorage backup and deduplicates concurrent StrictMode callbacks', async () => {
+    resetOAuthCallbackStateForTests();
+    const sessionMem = createMemoryStorage();
+    const localMem = createMemoryStorage();
+    vi.stubGlobal('sessionStorage', sessionMem);
+    vi.stubGlobal('localStorage', localMem);
+    vi.stubEnv('VITE_SPOTIFY_CLIENT_ID', 'client-123');
+
+    localMem.setItem(
+      'aotd_pkce_backup_v1',
+      JSON.stringify({
+        verifier: 'backup-verifier-123',
+        state: 'backup-state-456',
+        expiresAt: Date.now() + 60_000,
+      })
+    );
+
+    const replaceStateMock = vi.fn();
+    const originalLocation = window.location;
+    const originalHistory = window.history;
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: {
+        href: 'https://nkzr4.github.io/album-of-the-day/?code=auth-code-1&state=backup-state-456',
+        origin: 'https://nkzr4.github.io',
+        pathname: '/album-of-the-day/',
+      },
+    });
+    Object.defineProperty(window, 'history', {
+      configurable: true,
+      value: { replaceState: replaceStateMock },
+    });
+
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            access_token: 'fresh-access-tok',
+            expires_in: 3600,
+            refresh_token: 'fresh-refresh-tok',
+          }),
+          { status: 200 }
+        )
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ id: 'spotify-user-42', display_name: 'Ana' }), { status: 200 })
+      );
+
+    try {
+      const [first, second] = await Promise.all([
+        consumeSpotifyOAuthCallback(),
+        consumeSpotifyOAuthCallback(),
+      ]);
+      expect(first).toEqual({ accessToken: 'fresh-access-tok', userId: 'spotify-user-42' });
+      expect(second).toEqual(first);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(localMem.getItem('aotd_pkce_backup_v1')).toBeNull();
+    } finally {
+      Object.defineProperty(window, 'location', { configurable: true, value: originalLocation });
+      Object.defineProperty(window, 'history', { configurable: true, value: originalHistory });
+    }
+  });
+
+  it('refreshes expiring Spotify access token using stored refresh_token', async () => {
+    resetOAuthCallbackStateForTests();
+    const sessionMem = createMemoryStorage();
+    vi.stubGlobal('sessionStorage', sessionMem);
+    vi.stubEnv('VITE_SPOTIFY_CLIENT_ID', 'client-123');
+
+    sessionMem.setItem(
+      'aotd_spotify_oauth_token_v1',
+      JSON.stringify({
+        accessToken: 'old-access-tok',
+        expiresAt: Date.now() - 1000,
+        refreshToken: 'stored-refresh-tok',
+      })
+    );
+
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          access_token: 'renewed-access-tok',
+          expires_in: 3600,
+          refresh_token: 'rotated-refresh-tok',
+        }),
+        { status: 200 }
+      )
+    );
+
+    const token = await ensureValidSpotifyToken();
+    expect(token).toBe('renewed-access-tok');
+    const saved = JSON.parse(sessionMem.getItem('aotd_spotify_oauth_token_v1') || '{}');
+    expect(saved.accessToken).toBe('renewed-access-tok');
+    expect(saved.refreshToken).toBe('rotated-refresh-tok');
+
+    // Refresh returning 403 throws SpotifyAllowlistError and clears session
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response('User not registered in the Developer Dashboard', { status: 403 })
+    );
+    await expect(refreshSpotifyToken()).rejects.toBeInstanceOf(SpotifyAllowlistError);
+    expect(sessionMem.getItem('aotd_spotify_oauth_token_v1')).toBeNull();
   });
 });

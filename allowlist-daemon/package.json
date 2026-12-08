@@ -6,7 +6,9 @@
   "scripts": {
     "start": "tsx src/index.ts",
     "start:headed": "HEADLESS=false tsx src/index.ts",
+    "run:once": "tsx src/cli-run-once.ts",
     "allowlist:login": "tsx src/cli-login.ts",
+    "allowlist:export-session": "tsx src/cli-export-session.ts",
     "allowlist:inspect": "tsx src/cli-inspect.ts",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",

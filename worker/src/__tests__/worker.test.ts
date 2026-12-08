@@ -7,6 +7,7 @@ import {
   proposeAcclaimedAlbumsWithGemini,
   recordGeminiOutage,
   resetGeminiStatusForTests,
+  setGeminiRetryDelayForTests,
   validateAndAssembleGeminiResult,
 } from '../gemini';
 import {
@@ -931,5 +932,123 @@ describe('worker eligibility, matching, Gemini validator, fallback, and router',
     const proposed = await proposeAcclaimedAlbumsWithGemini(env, profile);
     expect(proposed.proposals).toHaveLength(1);
     expect(calledModels).toEqual(['gemini-3.5-flash-lite']);
+  });
+
+  it('cools down models that return HTTP 503 or time out so subsequent calls skip straight to healthy models', async () => {
+    resetGeminiStatusForTests();
+    setGeminiRetryDelayForTests(0);
+    const env = { GEMINI_API_KEY: 'test-key' };
+    const profile = makeOAuthProfile();
+    const finalists = [
+      makeFinalist('alb1', 'Artist A', 'Album 1', 2024, 66),
+      makeFinalist('alb2', 'Artist B', 'Album 2', 2025, 63),
+      makeFinalist('alb3', 'Artist C', 'Classic 1995', 1995, 55),
+    ];
+
+    const calledModels: string[] = [];
+    const sampleCuration = {
+      main_album_id: 'alb1',
+      genre_fusion_note: 'Nota',
+      critical_acclaim: 26,
+      critical_note: 'Aclamado',
+      critical_sources: 'Pitchfork 8.4',
+      contemporaneity_note: '2024',
+      novelty_note: 'Novo',
+      album_briefing: 'Briefing',
+      artist_briefing: 'Artista',
+      profile_connection: 'Conexao',
+      alternatives: [
+        { album_id: 'alb2', critical_acclaim: 24, critical_sources: 'RYM', rationale: 'R1', mini_briefing: 'M1' },
+        { album_id: 'alb3', critical_acclaim: 25, critical_sources: 'AOTY', rationale: 'R2', mini_briefing: 'M2' },
+      ],
+    };
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const match = urlStr.match(/\/models\/([^/:]+):/);
+      const model = match ? decodeURIComponent(match[1]) : 'unknown';
+      calledModels.push(model);
+
+      if (model === 'gemini-3.8-flash') {
+        throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+      }
+      if (model === 'gemini-3.6-flash') {
+        return new Response('high demand', { status: 503 });
+      }
+      return new Response(
+        JSON.stringify({
+          candidates: [{ content: { parts: [{ text: JSON.stringify(sampleCuration) }] } }],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    });
+
+    const first = await curateWithGemini(env, profile, finalists);
+    expect(first?.main_album_id).toBe('alb1');
+    expect(calledModels).toEqual(['gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3.5-flash-lite']);
+
+    // Second call skips both timed-out 3.8-flash and 503 3.6-flash
+    const second = await curateWithGemini(env, profile, finalists);
+    expect(second?.main_album_id).toBe('alb1');
+    expect(calledModels).toEqual([
+      'gemini-3.8-flash',
+      'gemini-3.6-flash',
+      'gemini-3.5-flash-lite',
+      'gemini-3.5-flash-lite',
+    ]);
+  });
+
+  it('retries fast transient HTTP 503 spikes once (preferring lite models) before failing', async () => {
+    resetGeminiStatusForTests();
+    setGeminiRetryDelayForTests(0);
+    const env = { GEMINI_API_KEY: 'test-key' };
+    const profile = makeOAuthProfile();
+
+    const attemptsByModel = new Map<string, number>();
+    const calledModels: string[] = [];
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const match = urlStr.match(/\/models\/([^/:]+):/);
+      const model = match ? decodeURIComponent(match[1]) : 'unknown';
+      const attempt = (attemptsByModel.get(model) ?? 0) + 1;
+      attemptsByModel.set(model, attempt);
+      calledModels.push(model);
+
+      // Fail all models on first pass with 503; succeed on retry of gemini-3.5-flash-lite
+      if (attempt === 1) {
+        return new Response('This model is currently experiencing high demand.', { status: 503 });
+      }
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      inferred_7d_genres: ['nu-jazz'],
+                      inferred_long_term_genres: ['art rock'],
+                      proposals: [{ artist: 'Nala Sinephro', title: 'Endlessness', year: 2024 }],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    });
+
+    const proposed = await proposeAcclaimedAlbumsWithGemini(env, profile);
+    expect(proposed.proposals).toHaveLength(1);
+    expect(calledModels).toEqual([
+      'gemini-3.5-flash-lite',
+      'gemini-flash-lite-latest',
+      'gemini-3.6-flash',
+      'gemini-3.8-flash',
+      'gemini-3.5-flash-lite',
+    ]);
   });
 });

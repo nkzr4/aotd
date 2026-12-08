@@ -3,10 +3,14 @@ import { AllowlistTicketView } from '../../types';
 import {
   ALLOWLIST_TICKET_KEY,
   clearAllowlistTicket,
+  clearRecentAllowlistApproval,
+  getRecentAllowlistApproval,
   loadAllowlistTicket,
   markDailyQuotaUsed,
+  mergeRemoteWithRecentLocalHistory,
   resetAllLocalAppState,
   saveAllowlistTicket,
+  saveRecentAllowlistApproval,
 } from '../storage';
 
 function createMemoryStorage(): Storage {
@@ -243,17 +247,33 @@ describe('allowlist frontend storage and apiClient', () => {
       )
     ).toBe('05:00');
 
-    const freeTicket = makeTicket({
+    const freeQueuedTicket = makeTicket({
+      status: 'queued',
+      fastTrack: true,
+      position: 1,
+      estimatedReadyAt: new Date(serverNowMs + 80_000).toISOString(),
+    });
+    expect(
+      formatCountdownMmSs(
+        freeQueuedTicket.estimatedReadyAt,
+        localBehindMs,
+        clockOffsetMs,
+        getTicketCountdownMaxSeconds(freeQueuedTicket)
+      )
+    ).toBe('01:20');
+
+    const freeAddingTicket = makeTicket({
+      status: 'adding_user',
       fastTrack: true,
       position: 1,
       estimatedReadyAt: new Date(serverNowMs + 20_000).toISOString(),
     });
     expect(
       formatCountdownMmSs(
-        freeTicket.estimatedReadyAt,
+        freeAddingTicket.estimatedReadyAt,
         localBehindMs,
         clockOffsetMs,
-        getTicketCountdownMaxSeconds(freeTicket)
+        getTicketCountdownMaxSeconds(freeAddingTicket)
       )
     ).toBe('00:20');
   });
@@ -301,5 +321,59 @@ describe('allowlist frontend storage and apiClient', () => {
         Object.defineProperty(AbortSignal, 'timeout', descriptor);
       }
     }
+  });
+
+  it('expires stale ready/failed tickets, tracks recent approvals, and merges recent local history safely', () => {
+    vi.stubGlobal('sessionStorage', createMemoryStorage());
+
+    const baseNow = Date.parse('2026-12-06T12:00:00.000Z');
+    const staleReady = makeTicket({
+      status: 'ready',
+      completedAt: new Date(baseNow - 7 * 60 * 60 * 1000).toISOString(),
+    });
+    saveAllowlistTicket(staleReady);
+    expect(loadAllowlistTicket(baseNow)).toBeNull();
+
+    const freshReady = makeTicket({
+      status: 'ready',
+      completedAt: new Date(baseNow - 10 * 60 * 1000).toISOString(),
+    });
+    saveAllowlistTicket(freshReady);
+    expect(loadAllowlistTicket(baseNow)).toEqual(freshReady);
+
+    saveRecentAllowlistApproval('Maria@Example.com', baseNow);
+    expect(getRecentAllowlistApproval(baseNow + 30_000)?.email).toBe('maria@example.com');
+    expect(getRecentAllowlistApproval(baseNow + 4 * 60 * 1000)).toBeNull();
+    clearRecentAllowlistApproval();
+
+    const recentLocalSameUser = {
+      id: 'local-fresh',
+      date: '2026-12-06',
+      generatedAt: new Date(baseNow - 30_000).toISOString(),
+      spotifyUserId: 'user-A',
+      mainAlbum: { albumId: 'a1' },
+    } as any;
+    const recentLocalOtherUser = {
+      id: 'local-other',
+      date: '2026-12-06',
+      generatedAt: new Date(baseNow - 10_000).toISOString(),
+      spotifyUserId: 'user-B',
+      mainAlbum: { albumId: 'a2' },
+    } as any;
+    const remoteItem = {
+      id: 'remote-1',
+      date: '2026-12-05',
+      generatedAt: new Date(baseNow - 24 * 60 * 60 * 1000).toISOString(),
+      spotifyUserId: 'user-A',
+      mainAlbum: { albumId: 'a3' },
+    } as any;
+
+    const merged = mergeRemoteWithRecentLocalHistory(
+      [remoteItem],
+      [recentLocalSameUser, recentLocalOtherUser],
+      'user-A',
+      baseNow
+    );
+    expect(merged.map((m) => m.id)).toEqual(['local-fresh', 'remote-1']);
   });
 });

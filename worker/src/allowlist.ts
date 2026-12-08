@@ -17,6 +17,13 @@ export const CYCLE_DURATION_MS = 5 * 60 * 1000;
 export const REMOVE_OFFSET_MS = 4 * 60 * 1000;
 export const ADD_OFFSET_MS = 4 * 60 * 1000 + 40 * 1000;
 export const FAST_TRACK_MS = 20 * 1000;
+export const CLOUD_BOOT_OVERHEAD_MS = 60 * 1000;
+export const ANCHOR_TO_CREATED_MAX_DELAY_MS = 150 * 1000;
+export const CLOUD_DISPATCH_DEBOUNCE_MS = 45 * 1000;
+export const CLOUD_REDISPATCH_STALE_MS = 120 * 1000;
+export const RUNNER_ACTIVE_RECENT_MS = 45 * 1000;
+export const DEFAULT_GITHUB_WORKFLOW_FILE = 'allowlist-runner.yml';
+export const DEFAULT_GITHUB_WORKFLOW_REF = 'main';
 export const REENTRY_COOLDOWN_MS = 10 * 60 * 1000;
 export const DAEMON_OFFLINE_THRESHOLD_MS = 5 * 60 * 1000;
 export const KV_HEARTBEAT_WRITE_INTERVAL_MS = 3 * 60 * 1000;
@@ -28,6 +35,7 @@ const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
 let memoryState: AllowlistState | null = null;
 let lastKvHeartbeatWriteMs = 0;
+let lastCloudDispatchMs = 0;
 const waitlistIpHits = new Map<string, number[]>();
 
 export function resolveAllowlistTzOffsetMinutes(env: Env): number {
@@ -117,6 +125,7 @@ function cloneState(state: AllowlistState): AllowlistState {
 export function resetAllowlistStateForTests(): void {
   memoryState = null;
   lastKvHeartbeatWriteMs = 0;
+  lastCloudDispatchMs = 0;
   waitlistIpHits.clear();
 }
 
@@ -216,11 +225,114 @@ export async function saveAllowlistState(
   }
 }
 
-export function isDaemonEffectivelyOnline(daemon: DaemonHeartbeat, nowMs: number): boolean {
+export function isCloudDispatchConfigured(env?: Env): boolean {
+  return Boolean(env?.GITHUB_DISPATCH_TOKEN?.trim() && env?.GITHUB_REPO?.trim());
+}
+
+export function isSessionExpiredPaused(daemon: DaemonHeartbeat): boolean {
+  return !daemon.online && daemon.reason === 'session_expired';
+}
+
+export function isDaemonEffectivelyOnline(
+  daemon: DaemonHeartbeat,
+  nowMs: number,
+  env?: Env
+): boolean {
+  if (isCloudDispatchConfigured(env)) {
+    return !isSessionExpiredPaused(daemon);
+  }
   if (!daemon.online || !daemon.lastSeenAt) return false;
   const lastSeenMs = Date.parse(daemon.lastSeenAt);
   if (!Number.isFinite(lastSeenMs)) return false;
   return nowMs - lastSeenMs <= DAEMON_OFFLINE_THRESHOLD_MS;
+}
+
+export async function triggerGitHubAllowlistWorkflow(env: Env): Promise<boolean> {
+  const token = env.GITHUB_DISPATCH_TOKEN?.trim();
+  const repo = env.GITHUB_REPO?.trim();
+  if (!token || !repo) return false;
+
+  const workflowFile = env.GITHUB_WORKFLOW_FILE?.trim() || DEFAULT_GITHUB_WORKFLOW_FILE;
+  const workflowRef = env.GITHUB_WORKFLOW_REF?.trim() || DEFAULT_GITHUB_WORKFLOW_REF;
+  const url = `https://api.github.com/repos/${repo}/actions/workflows/${encodeURIComponent(
+    workflowFile
+  )}/dispatches`;
+
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: 'application/vnd.github+json',
+        'Content-Type': 'application/json',
+        'User-Agent': 'aotd-worker',
+        'X-GitHub-Api-Version': '2022-11-28',
+      },
+      body: JSON.stringify({ ref: workflowRef }),
+      signal: AbortSignal.timeout(8_000),
+    });
+    if (!res.ok) {
+      console.error(
+        `[allowlist] Falha ao disparar GitHub Actions (${workflowFile}): HTTP ${res.status}`
+      );
+      return false;
+    }
+    return true;
+  } catch (err) {
+    console.error('[allowlist] Erro de rede ao disparar GitHub Actions:', err);
+    return false;
+  }
+}
+
+function shouldDispatchCloudRunner(
+  env: Env,
+  state: AllowlistState,
+  nowMs: number,
+  mode: 'new_request' | 'stale_check'
+): boolean {
+  if (!isCloudDispatchConfigured(env)) return false;
+  if (isSessionExpiredPaused(state.daemon)) return false;
+  if (state.queue.length === 0) return false;
+  if (state.dailyQuota.count >= DAILY_ADD_LIMIT) return false;
+
+  const storedDispatchMs = state.daemon.lastDispatchedAt
+    ? Date.parse(state.daemon.lastDispatchedAt)
+    : Number.NaN;
+  const effectiveLastDispatchMs = Math.max(
+    lastCloudDispatchMs,
+    Number.isFinite(storedDispatchMs) ? storedDispatchMs : 0
+  );
+
+  if (mode === 'new_request') {
+    return nowMs - effectiveLastDispatchMs >= CLOUD_DISPATCH_DEBOUNCE_MS;
+  }
+
+  // stale_check: self-heal if head is queued or stuck in an in-progress state and neither dispatch nor runner heartbeat happened recently
+  const headStatus = state.queue[0]?.status;
+  const isStuckableStatus =
+    headStatus === 'queued' ||
+    headStatus === 'processing' ||
+    headStatus === 'removing_oldest' ||
+    headStatus === 'adding_user';
+  if (!isStuckableStatus) return false;
+  const lastSeenMs = state.daemon.lastSeenAt ? Date.parse(state.daemon.lastSeenAt) : Number.NaN;
+  const effectiveLastSeenMs = Number.isFinite(lastSeenMs) ? lastSeenMs : 0;
+  return (
+    nowMs - effectiveLastDispatchMs >= CLOUD_REDISPATCH_STALE_MS &&
+    nowMs - effectiveLastSeenMs >= CLOUD_REDISPATCH_STALE_MS
+  );
+}
+
+async function runCloudDispatch(
+  env: Env,
+  ctx?: ExecutionContext
+): Promise<void> {
+  const work = triggerGitHubAllowlistWorkflow(env).then(() => undefined);
+  if (ctx && typeof ctx.waitUntil === 'function') {
+    ctx.waitUntil(work);
+    return;
+  }
+  await work;
 }
 
 export interface ValidatedSubmission {
@@ -269,11 +381,18 @@ export function validateAllowlistSubmission(
 export function computeTicketView(
   state: AllowlistState,
   entry: AllowlistEntry,
-  nowMs: number
+  nowMs: number,
+  env?: Env
 ): AllowlistTicketView {
   const queueIndex = state.queue.findIndex((item) => item.id === entry.id);
   const position = queueIndex >= 0 ? queueIndex + 1 : 0;
-  const daemonOnline = isDaemonEffectivelyOnline(state.daemon, nowMs);
+  const daemonOnline = isDaemonEffectivelyOnline(state.daemon, nowMs, env);
+  const cloudMode = isCloudDispatchConfigured(env);
+  const lastSeenMs = state.daemon.lastSeenAt ? Date.parse(state.daemon.lastSeenAt) : Number.NaN;
+  const runnerRecentlyActive =
+    state.daemon.online &&
+    Number.isFinite(lastSeenMs) &&
+    nowMs - lastSeenMs <= RUNNER_ACTIVE_RECENT_MS;
   const knownCount =
     typeof state.daemon.allowlistCount === 'number' &&
     Number.isFinite(state.daemon.allowlistCount)
@@ -298,7 +417,13 @@ export function computeTicketView(
     let headReadyMs = head?.readyAt ? Date.parse(head.readyAt) : Number.NaN;
     if (!Number.isFinite(headReadyMs)) {
       const headCreatedMs = head ? Date.parse(head.createdAt) : nowMs;
-      const duration = headFastTrack ? FAST_TRACK_MS : CYCLE_DURATION_MS;
+      const bootOverheadMs =
+        cloudMode && head?.status === 'queued' && !runnerRecentlyActive
+          ? CLOUD_BOOT_OVERHEAD_MS
+          : 0;
+      const duration = headFastTrack
+        ? FAST_TRACK_MS + bootOverheadMs
+        : CYCLE_DURATION_MS;
       headReadyMs = Number.isFinite(headCreatedMs)
         ? Math.max(nowMs, headCreatedMs + duration)
         : nowMs + duration;
@@ -435,7 +560,8 @@ export async function handleAllowlistRoute(
   env: Env,
   cors: Record<string, string>,
   clientIp: string,
-  originAllowed: boolean
+  originAllowed: boolean,
+  ctx?: ExecutionContext
 ): Promise<Response | null> {
   const url = new URL(request.url);
   const path = url.pathname;
@@ -463,6 +589,7 @@ export async function handleAllowlistRoute(
           queueLength: state.queue.length,
           daemon: state.daemon,
           dailyLimitReached,
+          sessionExpired: isSessionExpiredPaused(state.daemon),
         },
         200,
         cors
@@ -485,7 +612,7 @@ export async function handleAllowlistRoute(
       }
 
       const state = await loadAllowlistState(env, nowMs);
-      const wasEffectivelyOnline = isDaemonEffectivelyOnline(state.daemon, nowMs);
+      const wasEffectivelyOnline = isDaemonEffectivelyOnline(state.daemon, nowMs, env);
       const prevOnline = state.daemon.online;
       const prevReason = state.daemon.reason;
       const prevCount = state.daemon.allowlistCount;
@@ -504,6 +631,7 @@ export async function handleAllowlistRoute(
         lastSeenAt: nowIso,
         reason: nextReason,
         allowlistCount: nextCount,
+        lastDispatchedAt: state.daemon.lastDispatchedAt ?? null,
       };
 
       let markedEmailChanged = false;
@@ -557,9 +685,23 @@ export async function handleAllowlistRoute(
         return jsonResp({ entry: null }, 200, cors);
       }
 
-      const wasEffectivelyOnline = isDaemonEffectivelyOnline(state.daemon, nowMs);
+      const wasEffectivelyOnline = isDaemonEffectivelyOnline(state.daemon, nowMs, env);
 
       if (head.status !== 'queued') {
+        const lastSeenMs = state.daemon.lastSeenAt
+          ? Date.parse(state.daemon.lastSeenAt)
+          : Number.NaN;
+        const runnerRecentlyActive =
+          state.daemon.online &&
+          Number.isFinite(lastSeenMs) &&
+          nowMs - lastSeenMs <= RUNNER_ACTIVE_RECENT_MS;
+        const readyMs = head.readyAt ? Date.parse(head.readyAt) : Number.NaN;
+        const isOverdue = Number.isFinite(readyMs) && nowMs > readyMs + 60_000;
+
+        if (runnerRecentlyActive && !isOverdue) {
+          return jsonResp({ entry: null, alreadyClaimed: true }, 200, cors);
+        }
+
         head.notifyByEmail = true;
         await saveAllowlistState(env, state, {
           persistQueueKv: true,
@@ -601,7 +743,7 @@ export async function handleAllowlistRoute(
           wasEffectivelyOnline &&
           Number.isFinite(createdMs) &&
           nowMs - createdMs >= 0 &&
-          nowMs - createdMs <= 60_000;
+          nowMs - createdMs <= ANCHOR_TO_CREATED_MAX_DELAY_MS;
         const cycleStartMs = anchorToCreated ? createdMs : nowMs;
         head.startedAt = new Date(cycleStartMs).toISOString();
         head.removeAt = new Date(cycleStartMs + REMOVE_OFFSET_MS).toISOString();
@@ -708,7 +850,7 @@ export async function handleAllowlistRoute(
     const dailyQuotaView = computeDailyQuotaView(state, nowMs, tzOffsetMinutes);
     return jsonResp(
       {
-        daemonOnline: isDaemonEffectivelyOnline(state.daemon, nowMs),
+        daemonOnline: isDaemonEffectivelyOnline(state.daemon, nowMs, env),
         queueLength: state.queue.length,
         maxQueueSize: MAX_QUEUE_SIZE,
         allowlistCount: state.daemon.allowlistCount ?? null,
@@ -737,10 +879,20 @@ export async function handleAllowlistRoute(
     // Deduplicate active queue entries by normalized email
     const existing = state.queue.find((item) => item.email === validation.email);
     if (existing) {
+      if (shouldDispatchCloudRunner(env, state, nowMs, 'stale_check')) {
+        lastCloudDispatchMs = nowMs;
+        state.daemon.lastDispatchedAt = nowIso;
+        await saveAllowlistState(env, state, {
+          persistQueueKv: false,
+          persistDaemonKv: true,
+          nowMs,
+        });
+        await runCloudDispatch(env, ctx);
+      }
       return jsonResp(
         {
           deduplicated: true,
-          ticket: computeTicketView(state, existing, nowMs),
+          ticket: computeTicketView(state, existing, nowMs, env),
         },
         200,
         cors
@@ -806,7 +958,7 @@ export async function handleAllowlistRoute(
       );
     }
 
-    const daemonOnline = isDaemonEffectivelyOnline(state.daemon, nowMs);
+    const daemonOnline = isDaemonEffectivelyOnline(state.daemon, nowMs, env);
     const knownFreeSlot =
       typeof state.daemon.allowlistCount === 'number' &&
       Number.isFinite(state.daemon.allowlistCount) &&
@@ -824,16 +976,27 @@ export async function handleAllowlistRoute(
 
     state.queue.push(entry);
     recordWaitlistIpHit(clientIp, nowMs);
+
+    const shouldDispatch = shouldDispatchCloudRunner(env, state, nowMs, 'new_request');
+    if (shouldDispatch) {
+      lastCloudDispatchMs = nowMs;
+      state.daemon.lastDispatchedAt = nowIso;
+    }
+
     await saveAllowlistState(env, state, {
       persistQueueKv: true,
-      persistDaemonKv: false,
+      persistDaemonKv: shouldDispatch,
       nowMs,
     });
+
+    if (shouldDispatch) {
+      await runCloudDispatch(env, ctx);
+    }
 
     return jsonResp(
       {
         deduplicated: false,
-        ticket: computeTicketView(state, entry, nowMs),
+        ticket: computeTicketView(state, entry, nowMs, env),
       },
       201,
       cors
@@ -847,7 +1010,7 @@ export async function handleAllowlistRoute(
       return jsonResp({ error: 'ID do ticket inválido.' }, 400, cors);
     }
 
-    const state = await loadAllowlistState(env);
+    const state = await loadAllowlistState(env, nowMs);
     const entry =
       state.queue.find((item) => item.id === id) ??
       state.recent.find((item) => item.id === id);
@@ -856,7 +1019,27 @@ export async function handleAllowlistRoute(
       return jsonResp({ error: 'Solicitação não encontrada na lista de espera.' }, 404, cors);
     }
 
-    return jsonResp({ ticket: computeTicketView(state, entry, nowMs) }, 200, cors);
+    const isEntryActive =
+      entry.status === 'queued' ||
+      entry.status === 'processing' ||
+      entry.status === 'removing_oldest' ||
+      entry.status === 'adding_user';
+
+    if (
+      isEntryActive &&
+      shouldDispatchCloudRunner(env, state, nowMs, 'stale_check')
+    ) {
+      lastCloudDispatchMs = nowMs;
+      state.daemon.lastDispatchedAt = nowIso;
+      await saveAllowlistState(env, state, {
+        persistQueueKv: false,
+        persistDaemonKv: true,
+        nowMs,
+      });
+      await runCloudDispatch(env, ctx);
+    }
+
+    return jsonResp({ ticket: computeTicketView(state, entry, nowMs, env) }, 200, cors);
   }
 
   return jsonResp({ error: 'Rota não encontrada.' }, 404, cors);

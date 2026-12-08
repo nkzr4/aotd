@@ -6,13 +6,19 @@ import {
 } from '../services/apiClient';
 import { AllowlistServiceStatus, AllowlistTicketView } from '../types';
 
+export type AllowlistModalReason = 'default' | 'revoked' | 'recent_approval';
+
 interface AllowlistModalProps {
   open: boolean;
   ticket: AllowlistTicketView | null;
+  reason?: AllowlistModalReason;
+  recentApprovedEmail?: string | null;
+  hasLocalHistory?: boolean;
   onClose: () => void;
   onTicketCreated: (ticket: AllowlistTicketView) => void;
   onResetTicket: () => void;
-  onCompleteAndReload: () => void;
+  onCompleteAndConnect: () => void;
+  onRetryConnect?: () => void;
 }
 
 const SPOTIFY_ICON = (
@@ -41,7 +47,9 @@ export function formatCountdownMmSs(
 }
 
 export function getTicketCountdownMaxSeconds(ticket: AllowlistTicketView): number | undefined {
-  if (ticket.fastTrack && ticket.position <= 1) return 20;
+  if (ticket.fastTrack && ticket.position <= 1) {
+    return ticket.status === 'queued' ? 90 : 20;
+  }
   if (!ticket.fastTrack && ticket.position === 1) return 300;
   return undefined;
 }
@@ -50,11 +58,11 @@ function getStageLabel(ticket: AllowlistTicketView): string {
   switch (ticket.status) {
     case 'queued':
       if (ticket.fastTrack && ticket.position <= 1) {
-        return 'Vaga disponível! Iniciando inclusão da sua conta...';
+        return 'Vaga disponível! Iniciando inclusão da sua conta (~1 min)...';
       }
       return ticket.position > 1
         ? `Aguardando ${ticket.position - 1} ${ticket.position - 1 === 1 ? 'pessoa' : 'pessoas'} à frente na fila.`
-        : 'Na fila para iniciar a liberação automática.';
+        : 'Iniciando automação para liberar sua vaga...';
     case 'processing':
       return 'Contagem iniciada — preparando sua vaga na allowlist.';
     case 'removing_oldest':
@@ -73,10 +81,14 @@ function getStageLabel(ticket: AllowlistTicketView): string {
 export const AllowlistModal: React.FC<AllowlistModalProps> = ({
   open,
   ticket,
+  reason = 'default',
+  recentApprovedEmail = null,
+  hasLocalHistory = false,
   onClose,
   onTicketCreated,
   onResetTicket,
-  onCompleteAndReload,
+  onCompleteAndConnect,
+  onRetryConnect,
 }) => {
   const [exiting, setExiting] = useState(false);
   const [name, setName] = useState('');
@@ -86,13 +98,15 @@ export const AllowlistModal: React.FC<AllowlistModalProps> = ({
   const [formError, setFormError] = useState<string | null>(null);
   const [serviceStatus, setServiceStatus] = useState<AllowlistServiceStatus | null>(null);
   const [statusLoading, setStatusLoading] = useState(false);
+  const [statusError, setStatusError] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [clockOffsetMs, setClockOffsetMs] = useState(0);
-  const [reloading, setReloading] = useState(false);
+  const [connecting, setConnecting] = useState(false);
   const [finalizingTooLong, setFinalizingTooLong] = useState(false);
   const [dailyLimitHit, setDailyLimitHit] = useState(false);
-  const onCompleteAndReloadRef = useRef(onCompleteAndReload);
-  onCompleteAndReloadRef.current = onCompleteAndReload;
+  const [forceFormFromRecentApproval, setForceFormFromRecentApproval] = useState(false);
+  const onCompleteAndConnectRef = useRef(onCompleteAndConnect);
+  onCompleteAndConnectRef.current = onCompleteAndConnect;
 
   useEffect(() => {
     const localNow = Date.now();
@@ -110,11 +124,15 @@ export const AllowlistModal: React.FC<AllowlistModalProps> = ({
   useEffect(() => {
     if (!open) {
       setExiting(false);
+      setConnecting(false);
       return;
     }
     setExiting(false);
+    setConnecting(false);
     setFormError(null);
+    setStatusError(false);
     setDailyLimitHit(false);
+    setForceFormFromRecentApproval(false);
     setNowMs(Date.now());
 
     if (!ticket) {
@@ -124,13 +142,17 @@ export const AllowlistModal: React.FC<AllowlistModalProps> = ({
         .then((status) => {
           if (active) {
             setServiceStatus(status);
+            setStatusError(false);
             if (status.dailyLimitReached) {
               setDailyLimitHit(true);
             }
           }
         })
         .catch(() => {
-          if (active) setServiceStatus(null);
+          if (active) {
+            setServiceStatus(null);
+            setStatusError(true);
+          }
         })
         .finally(() => {
           if (active) setStatusLoading(false);
@@ -156,15 +178,6 @@ export const AllowlistModal: React.FC<AllowlistModalProps> = ({
     return () => window.clearInterval(timer);
   }, [open, ticket?.status, ticket?.daemonOnline, ticket?.estimatedReadyAt]);
 
-  useEffect(() => {
-    if (!open || ticket?.status !== 'ready') return;
-    const timer = window.setTimeout(() => {
-      setReloading(true);
-      onCompleteAndReloadRef.current();
-    }, 1800);
-    return () => window.clearTimeout(timer);
-  }, [open, ticket?.status]);
-
   const isWaiting = Boolean(
     ticket &&
       (ticket.status === 'queued' ||
@@ -184,50 +197,39 @@ export const AllowlistModal: React.FC<AllowlistModalProps> = ({
   const isFinalizing = Boolean(isWaiting && ticket?.daemonOnline && countdown === '00:00');
 
   useEffect(() => {
-    if (!open || !isFinalizing || !ticket?.addedAt) return;
-    const timer = window.setTimeout(() => {
-      setReloading(true);
-      onCompleteAndReloadRef.current();
-    }, 2500);
-    return () => window.clearTimeout(timer);
-  }, [open, isFinalizing, ticket?.addedAt]);
-
-  useEffect(() => {
     if (!open || !isFinalizing) {
       setFinalizingTooLong(false);
       return;
     }
     const timer = window.setTimeout(() => {
       setFinalizingTooLong(true);
-    }, 15_000);
+    }, 20_000);
     return () => window.clearTimeout(timer);
   }, [open, isFinalizing]);
+
+  const handleCloseRef = useRef<() => void>(() => {});
 
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        handleClose();
+        handleCloseRef.current();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  });
+  }, [open]);
 
   if (!open) return null;
 
   const handleClose = () => {
-    if (ticket?.status === 'ready') {
-      setReloading(true);
-      onCompleteAndReloadRef.current();
-      return;
-    }
     if (exiting) return;
     setExiting(true);
     window.setTimeout(() => {
       onClose();
     }, 220);
   };
+  handleCloseRef.current = handleClose;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -265,10 +267,23 @@ export const AllowlistModal: React.FC<AllowlistModalProps> = ({
   };
 
   const handleContinueNow = () => {
-    if (reloading) return;
-    setReloading(true);
-    onCompleteAndReloadRef.current();
+    if (connecting) return;
+    setConnecting(true);
+    onCompleteAndConnectRef.current();
   };
+
+  const handleRetryConnectClick = () => {
+    if (connecting) return;
+    setConnecting(true);
+    if (onRetryConnect) {
+      onRetryConnect();
+    } else {
+      onCompleteAndConnectRef.current();
+    }
+  };
+
+  const showRecentApprovalNotice =
+    !ticket && reason === 'recent_approval' && !forceFormFromRecentApproval;
 
   return (
     <div
@@ -294,7 +309,55 @@ export const AllowlistModal: React.FC<AllowlistModalProps> = ({
 
         <span className="floating-toast-tag">Acesso à Allowlist</span>
 
-        {!ticket && (dailyLimitHit || serviceStatus?.dailyLimitReached) && (
+        {showRecentApprovalNotice && (
+          <>
+            <div className="allowlist-status-pill is-online">
+              Acesso liberado recentemente
+            </div>
+            <h2 id="allowlist-modal-title" className="allowlist-modal-title">
+              Aguardando sincronização do Spotify
+            </h2>
+            <p className="allowlist-modal-copy">
+              {recentApprovedEmail ? (
+                <>
+                  O e-mail <strong>{recentApprovedEmail}</strong> acabou de entrar na
+                  allowlist. O Spotify pode levar até 1 minuto para reconhecer a
+                  liberação — ou você pode ter feito login com outra conta do Spotify.
+                </>
+              ) : (
+                <>
+                  Sua conta acabou de entrar na allowlist. O Spotify pode levar até 1
+                  minuto para reconhecer a liberação — confirme se você selecionou a
+                  mesma conta cadastrada.
+                </>
+              )}
+            </p>
+            <button
+              type="button"
+              className="slide-btn slide-btn-connect noselect"
+              style={{ marginTop: 6 }}
+              disabled={connecting}
+              onClick={handleRetryConnectClick}
+            >
+              <span className="text">
+                {connecting ? 'Redirecionando...' : 'Tentar conectar novamente'}
+              </span>
+              <span className="icon">{SPOTIFY_ICON}</span>
+            </button>
+            <button
+              type="button"
+              className="allowlist-submit-btn"
+              style={{ marginTop: 10, opacity: 0.85 }}
+              onClick={() => setForceFormFromRecentApproval(true)}
+            >
+              Informar outro e-mail na fila
+            </button>
+          </>
+        )}
+
+        {!ticket &&
+          !showRecentApprovalNotice &&
+          (dailyLimitHit || serviceStatus?.dailyLimitReached) && (
           <>
             <div className="allowlist-status-pill is-offline">
               Limite diário atingido (5/5 hoje)
@@ -307,6 +370,9 @@ export const AllowlistModal: React.FC<AllowlistModalProps> = ({
               <strong>5 novos usuários por dia</strong> na allowlist, e o limite de
               hoje já foi atingido. As vagas são liberadas novamente à meia-noite —
               tente novamente amanhã!
+              {hasLocalHistory
+                ? ' Enquanto isso, você ainda pode consultar seu histórico salvo localmente.'
+                : ''}
             </p>
             <button
               type="button"
@@ -318,28 +384,55 @@ export const AllowlistModal: React.FC<AllowlistModalProps> = ({
           </>
         )}
 
-        {!ticket && !(dailyLimitHit || serviceStatus?.dailyLimitReached) && (
+        {!ticket &&
+          !showRecentApprovalNotice &&
+          !(dailyLimitHit || serviceStatus?.dailyLimitReached) && (
           <>
             <h2 id="allowlist-modal-title" className="allowlist-modal-title">
-              Solicitar entrada no Álbum do Dia
+              {reason === 'revoked'
+                ? 'Reentrar na allowlist do Spotify'
+                : 'Solicitar entrada no Álbum do Dia'}
             </h2>
             <p className="allowlist-modal-copy">
-              Por limitações do Spotify em modo de desenvolvimento, o app aceita
-              apenas <strong>5 contas simultâneas</strong> na allowlist. Preencha seu
-              nome e e-mail exatamente como estão na sua conta do Spotify para
-              entrar na fila.
+              {reason === 'revoked' ? (
+                <>
+                  Como o Spotify em modo de desenvolvimento permite apenas{' '}
+                  <strong>5 contas simultâneas</strong>, sua vaga foi rotacionada para
+                  outro ouvinte.{' '}
+                  {hasLocalHistory ? (
+                    <>
+                      <strong>Seu histórico continua salvo.</strong>{' '}
+                    </>
+                  ) : null}
+                  Preencha seu nome e e-mail do Spotify abaixo para voltar à fila.
+                </>
+              ) : (
+                <>
+                  Por limitações do Spotify em modo de desenvolvimento, o app aceita
+                  apenas <strong>5 contas simultâneas</strong> na allowlist. Preencha seu
+                  nome e e-mail exatamente como estão na sua conta do Spotify para
+                  entrar na fila.
+                </>
+              )}
             </p>
 
             {statusLoading ? (
               <div className="allowlist-status-pill is-neutral">
                 Verificando disponibilidade da fila...
               </div>
+            ) : statusError ? (
+              <div className="allowlist-status-pill is-offline">
+                Não foi possível verificar o status da fila agora — você ainda pode enviar seu pedido
+              </div>
             ) : serviceStatus ? (
               serviceStatus.daemonOnline ? (
                 <div className="allowlist-status-pill is-online">
                   Automação online &bull;{' '}
                   {serviceStatus.queueLength === 0
-                    ? 'fila livre (~5 min)'
+                    ? typeof serviceStatus.allowlistCount === 'number' &&
+                      serviceStatus.allowlistCount < 5
+                      ? 'vaga livre (~1 min)'
+                      : 'fila livre (~5 min)'
                     : `${serviceStatus.queueLength} ${serviceStatus.queueLength === 1 ? 'pessoa' : 'pessoas'} na fila`}
                   {typeof serviceStatus.dailyRemaining === 'number'
                     ? ` • ${serviceStatus.dailyRemaining} ${
@@ -450,12 +543,12 @@ export const AllowlistModal: React.FC<AllowlistModalProps> = ({
                   <button
                     type="button"
                     className="allowlist-submit-btn"
-                    disabled={reloading}
+                    disabled={connecting}
                     onClick={handleContinueNow}
                   >
-                    {reloading
-                      ? 'Recarregando...'
-                      : 'Já finalizou o tempo? Recarregar e conectar'}
+                    {connecting
+                      ? 'Redirecionando...'
+                      : 'Já finalizou o tempo? Tentar conectar agora'}
                   </button>
                 )}
               </>
@@ -481,19 +574,19 @@ export const AllowlistModal: React.FC<AllowlistModalProps> = ({
               Sua conta já está na allowlist!
             </h2>
             <p className="allowlist-modal-copy">
-              Tudo pronto para <strong>{ticket.name}</strong> ({ticket.email}). A página
-              será recarregada agora para você conectar ao Spotify como no primeiro acesso.
+              Tudo pronto para <strong>{ticket.name}</strong> ({ticket.email}). Clique
+              abaixo para conectar sua conta do Spotify e usar o aplicativo.
             </p>
             {formError && <p className="allowlist-error">{formError}</p>}
             <button
               type="button"
               className="slide-btn slide-btn-connect noselect"
               style={{ marginTop: 6 }}
-              disabled={reloading}
+              disabled={connecting}
               onClick={handleContinueNow}
             >
               <span className="text">
-                {reloading ? 'Recarregando...' : 'Continuar para o login agora'}
+                {connecting ? 'Redirecionando...' : 'Conectar ao Spotify agora'}
               </span>
               <span className="icon">{SPOTIFY_ICON}</span>
             </button>

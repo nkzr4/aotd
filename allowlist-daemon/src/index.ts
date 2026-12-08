@@ -16,6 +16,7 @@ async function main(): Promise<void> {
     dashboardUsersUrl: config.dashboardUsersUrl,
     executablePath: config.chromiumExecutablePath,
     profileDir: config.browserProfileDir,
+    storageState: config.storageState,
     headless: config.headless,
     protectedEmails: config.protectedEmails,
   });

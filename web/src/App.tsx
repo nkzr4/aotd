@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { AllowlistModal } from './components/AllowlistModal';
+import { AllowlistModal, AllowlistModalReason } from './components/AllowlistModal';
 import { FloatingNotice, FloatingToast } from './components/FloatingToast';
 import { HistoryModal } from './components/HistoryModal';
 import { HistoryView } from './components/HistoryView';
@@ -20,27 +20,37 @@ import {
 import {
   clearSpotifyToken,
   consumeSpotifyOAuthCallback,
+  ensureValidSpotifyToken,
   fetchAndStoreSpotifyUserId,
-  getRedirectUri,
   getStoredSpotifyToken,
   getStoredSpotifyUserId,
+  hasSpotifyOAuthCallbackParams,
+  hasStoredSpotifyRefreshToken,
+  isStoredSpotifyTokenExpiringSoon,
+  refreshSpotifyToken,
   SPOTIFY_ALLOWLIST_MSG,
+  SPOTIFY_SESSION_EXPIRED_MSG,
   SpotifyAllowlistError,
+  SpotifyUnauthorizedError,
+  startSpotifyOAuth,
 } from './services/spotifyOAuth';
 import {
+  clearAccountHistoryAndCache,
   clearAllowlistTicket,
+  clearRecentAllowlistApproval,
   deleteRecommendation,
   getLocalDateIso,
+  getRecentAllowlistApproval,
   hasUsedDailyQuota,
   loadAllowlistTicket,
   loadAnyCachedDailyRecommendation,
   loadCachedDailyRecommendation,
   loadHistory,
   markDailyQuotaUsed,
-  resetAllLocalAppState,
+  mergeRemoteWithRecentLocalHistory,
   saveAllowlistTicket,
   saveCachedDailyRecommendation,
-  saveHistoryList,
+  saveRecentAllowlistApproval,
   saveRecommendation,
 } from './services/storage';
 import { AllowlistTicketView, DailyRecommendation } from './types';
@@ -97,6 +107,9 @@ export const App: React.FC = () => {
   const [spotifyUserId, setSpotifyUserId] = useState<string | null>(() =>
     getStoredSpotifyUserId()
   );
+  const [isAuthenticating, setIsAuthenticating] = useState<boolean>(() =>
+    hasSpotifyOAuthCallbackParams()
+  );
   const [history, setHistory] = useState<DailyRecommendation[]>(() => loadHistory());
   const [view, setView] = useState<AppView>('gate');
   const [activeRecId, setActiveRecId] = useState<string | null>(null);
@@ -106,13 +119,17 @@ export const App: React.FC = () => {
   const [notice, setNotice] = useState<FloatingNotice | null>(null);
   const [gateResetKey, setGateResetKey] = useState(0);
   const [allowlistModalOpen, setAllowlistModalOpen] = useState(false);
+  const [allowlistNeeded, setAllowlistNeeded] = useState(false);
+  const [allowlistReason, setAllowlistReason] = useState<AllowlistModalReason>('default');
+  const [recentApprovedEmail, setRecentApprovedEmail] = useState<string | null>(null);
   const [allowlistTicket, setAllowlistTicket] = useState<AllowlistTicketView | null>(() =>
     loadAllowlistTicket()
   );
   const recommendAbortRef = useRef<AbortController | null>(null);
   const isGeneratingRef = useRef(false);
   const loaderTimeoutRef = useRef<number | null>(null);
-  const isReloadingCleanRef = useRef(false);
+  const viewRef = useRef<AppView>(view);
+  viewRef.current = view;
 
   useEffect(() => {
     const onPageShow = (event: PageTransitionEvent) => {
@@ -151,17 +168,56 @@ export const App: React.FC = () => {
     setGateResetKey((k) => k + 1);
   };
 
-  const openAllowlistFlow = (fallbackMessage?: string) => {
+  const openAllowlistFlow = (options?: {
+    fallbackMessage?: string;
+    wasAuthenticated?: boolean;
+    deferModalIfReading?: boolean;
+  }) => {
+    const fallbackMessage = options?.fallbackMessage;
+    const wasAuthenticated = options?.wasAuthenticated ?? false;
+    const deferModalIfReading = options?.deferModalIfReading ?? false;
+
     clearSpotifyToken();
     setSpotifyToken(null);
     setSpotifyUserId(null);
     setGateResetKey((k) => k + 1);
+    setAllowlistNeeded(true);
+
     if (!isWorkerConfigured()) {
       triggerGateNotice(fallbackMessage || SPOTIFY_ALLOWLIST_MSG, 'Acesso restrito');
       return;
     }
+
+    const recentApproval = getRecentAllowlistApproval();
+    if (recentApproval && !allowlistTicket) {
+      setAllowlistReason('recent_approval');
+      setRecentApprovedEmail(recentApproval.email);
+    } else if (wasAuthenticated || loadHistory().length > 0) {
+      setAllowlistReason('revoked');
+      setRecentApprovedEmail(null);
+    } else {
+      setAllowlistReason('default');
+      setRecentApprovedEmail(null);
+    }
+
+    if (deferModalIfReading && viewRef.current !== 'gate') {
+      setNotice({
+        tag: 'Allowlist',
+        message:
+          'Sua conta saiu da allowlist rotativa do Spotify. Seu histórico local continua salvo — volte ao início quando quiser reentrar na fila.',
+      });
+      return;
+    }
+
     setNotice(null);
     setAllowlistModalOpen(true);
+  };
+
+  const handleSessionExpired = (message = SPOTIFY_SESSION_EXPIRED_MSG) => {
+    clearSpotifyToken();
+    setSpotifyToken(null);
+    setSpotifyUserId(null);
+    triggerGateNotice(message, 'Sessão expirada');
   };
 
   const handleClearAllowlistTicket = () => {
@@ -169,24 +225,59 @@ export const App: React.FC = () => {
     setAllowlistTicket(null);
   };
 
-  const handleCompleteAllowlistAndReload = () => {
-    isReloadingCleanRef.current = true;
-    resetAllLocalAppState();
+  const handleCompleteAllowlistAndConnect = () => {
+    if (allowlistTicket?.email) {
+      saveRecentAllowlistApproval(allowlistTicket.email);
+      setRecentApprovedEmail(allowlistTicket.email);
+    }
+    clearAllowlistTicket();
+    setAllowlistTicket(null);
     clearSpotifyToken();
-    window.history.replaceState({}, document.title, getRedirectUri());
-    window.location.reload();
+    setSpotifyToken(null);
+    setSpotifyUserId(null);
+    setAllowlistModalOpen(false);
+    setNotice(null);
+
+    void startSpotifyOAuth().catch((err) => {
+      triggerGateNotice(
+        err instanceof Error ? err.message : 'Não foi possível iniciar a autenticação com o Spotify.'
+      );
+    });
+  };
+
+  const handleRetrySpotifyConnect = () => {
+    clearSpotifyToken();
+    setSpotifyToken(null);
+    setSpotifyUserId(null);
+    setAllowlistModalOpen(false);
+    setNotice(null);
+
+    void startSpotifyOAuth().catch((err) => {
+      triggerGateNotice(
+        err instanceof Error ? err.message : 'Não foi possível iniciar a autenticação com o Spotify.'
+      );
+    });
   };
 
   useEffect(() => {
     let mounted = true;
+    const hadCallbackParams = hasSpotifyOAuthCallbackParams();
+    if (hadCallbackParams) {
+      setIsAuthenticating(true);
+    }
+
     consumeSpotifyOAuthCallback()
-      .then((res) => {
+      .then(async (res) => {
         if (!mounted) return;
         if (res) {
+          const currentLocalHistory = loadHistory();
           if (
             res.userId &&
-            history.some((item) => item.spotifyUserId && item.spotifyUserId !== res.userId)
+            currentLocalHistory.some(
+              (item) => item.spotifyUserId && item.spotifyUserId !== res.userId
+            )
           ) {
+            clearAccountHistoryAndCache();
             setHistory([]);
             setActiveRecId(null);
             setSelectedHistoryId(null);
@@ -194,52 +285,126 @@ export const App: React.FC = () => {
           setSpotifyToken(res.accessToken);
           if (res.userId) setSpotifyUserId(res.userId);
           setNotice(null);
+          setAllowlistNeeded(false);
+          clearRecentAllowlistApproval();
+          setRecentApprovedEmail(null);
           handleClearAllowlistTicket();
           setAllowlistModalOpen(false);
-        } else {
-          const existingToken = getStoredSpotifyToken();
-          if (existingToken && !getStoredSpotifyUserId()) {
-            void fetchAndStoreSpotifyUserId(existingToken)
-              .then((id) => {
-                if (mounted && id) setSpotifyUserId(id);
-              })
-              .catch((err) => {
-                if (!mounted) return;
-                if (err instanceof SpotifyAllowlistError) {
-                  openAllowlistFlow(err.message);
-                }
+          return;
+        }
+
+        let existingToken = getStoredSpotifyToken();
+        if (!existingToken && hasStoredSpotifyRefreshToken()) {
+          try {
+            existingToken = await ensureValidSpotifyToken();
+            if (mounted && existingToken) {
+              setSpotifyToken(existingToken);
+            }
+          } catch (err) {
+            if (!mounted) return;
+            if (err instanceof SpotifyAllowlistError) {
+              openAllowlistFlow({
+                fallbackMessage: err.message,
+                wasAuthenticated: true,
+                deferModalIfReading: true,
               });
+              return;
+            }
+          }
+        }
+
+        if (existingToken && !getStoredSpotifyUserId()) {
+          try {
+            const id = await fetchAndStoreSpotifyUserId(existingToken);
+            if (mounted && id) setSpotifyUserId(id);
+          } catch (err) {
+            if (!mounted) return;
+            if (err instanceof SpotifyAllowlistError) {
+              openAllowlistFlow({
+                fallbackMessage: err.message,
+                wasAuthenticated: true,
+                deferModalIfReading: true,
+              });
+            } else if (err instanceof SpotifyUnauthorizedError) {
+              handleSessionExpired(err.message);
+            }
           }
         }
       })
       .catch((err) => {
         if (!mounted) return;
         if (err instanceof SpotifyAllowlistError) {
-          openAllowlistFlow(err.message);
+          openAllowlistFlow({ fallbackMessage: err.message });
+          return;
+        }
+        if (err instanceof SpotifyUnauthorizedError) {
+          handleSessionExpired(err.message);
           return;
         }
         triggerGateNotice(
           err instanceof Error ? err.message : 'Falha na autenticação OAuth do Spotify.'
         );
+      })
+      .finally(() => {
+        if (mounted) {
+          setIsAuthenticating(false);
+        }
       });
     return () => {
       mounted = false;
     };
   }, []);
 
+  // Proactively refresh expiring Spotify token when the user returns to the tab
+  useEffect(() => {
+    if (!spotifyToken) return;
+    const maybeRefresh = () => {
+      if (document.visibilityState !== 'visible') return;
+      if (!isStoredSpotifyTokenExpiringSoon()) return;
+      void ensureValidSpotifyToken()
+        .then((nextToken) => {
+          if (nextToken && nextToken !== spotifyToken) {
+            setSpotifyToken(nextToken);
+          } else if (!nextToken) {
+            handleSessionExpired();
+          }
+        })
+        .catch((err) => {
+          if (err instanceof SpotifyAllowlistError) {
+            openAllowlistFlow({
+              fallbackMessage: err.message,
+              wasAuthenticated: true,
+              deferModalIfReading: true,
+            });
+          }
+        });
+    };
+    window.addEventListener('focus', maybeRefresh);
+    document.addEventListener('visibilitychange', maybeRefresh);
+    return () => {
+      window.removeEventListener('focus', maybeRefresh);
+      document.removeEventListener('visibilitychange', maybeRefresh);
+    };
+  }, [spotifyToken]);
+
   // Load per-account cloud history whenever a Spotify OAuth token is active
   useEffect(() => {
     if (!spotifyToken || !isWorkerConfigured()) return;
     let mounted = true;
 
-    void fetchRemoteHistory(spotifyToken)
-      .then((remote) => {
+    const loadRemote = async (tokenToUse: string, allowRefreshRetry: boolean): Promise<void> => {
+      try {
+        const remote = await fetchRemoteHistory(tokenToUse);
         if (!mounted) return;
         if (remote.userId) {
           setSpotifyUserId(remote.userId);
         }
         if (Array.isArray(remote.history)) {
-          const synced = saveHistoryList(remote.history);
+          const synced = mergeRemoteWithRecentLocalHistory(
+            remote.history,
+            loadHistory(),
+            remote.userId
+          );
           setHistory(synced);
         }
         if (remote.todayCached) {
@@ -247,23 +412,53 @@ export const App: React.FC = () => {
           saveCachedDailyRecommendation(cacheKey, remote.todayCached);
           markDailyQuotaUsed(cacheKey, remote.todayCached.date);
         }
-      })
-      .catch((err) => {
+      } catch (err) {
         if (!mounted) return;
         if (
           err instanceof ApiHttpError &&
           (err.status === 403 || err.code === 'SPOTIFY_NOT_ALLOWLISTED')
         ) {
-          openAllowlistFlow(err.message);
+          openAllowlistFlow({
+            fallbackMessage: err.message,
+            wasAuthenticated: true,
+            deferModalIfReading: true,
+          });
+          return;
         }
-      });
+        if (err instanceof ApiHttpError && err.status === 401) {
+          if (allowRefreshRetry && hasStoredSpotifyRefreshToken()) {
+            try {
+              const refreshed = await refreshSpotifyToken();
+              if (!mounted) return;
+              if (refreshed) {
+                setSpotifyToken(refreshed);
+                return;
+              }
+            } catch (refreshErr) {
+              if (!mounted) return;
+              if (refreshErr instanceof SpotifyAllowlistError) {
+                openAllowlistFlow({
+                  fallbackMessage: refreshErr.message,
+                  wasAuthenticated: true,
+                  deferModalIfReading: true,
+                });
+                return;
+              }
+            }
+          }
+          handleSessionExpired();
+        }
+      }
+    };
+
+    void loadRemote(spotifyToken, true);
 
     return () => {
       mounted = false;
     };
   }, [spotifyToken]);
 
-  // Background polling for active allowlist waitlist tickets
+  // Background polling for active allowlist waitlist tickets (pauses while tab is hidden)
   useEffect(() => {
     if (!allowlistTicket || !isWorkerConfigured()) return;
     const isActive =
@@ -275,10 +470,10 @@ export const App: React.FC = () => {
 
     let mounted = true;
     const poll = () => {
-      if (isReloadingCleanRef.current) return;
+      if (document.visibilityState === 'hidden') return;
       void fetchAllowlistTicket(allowlistTicket.id)
         .then((latest) => {
-          if (!mounted || isReloadingCleanRef.current) return;
+          if (!mounted) return;
           saveAllowlistTicket(latest);
           setAllowlistTicket(latest);
           if (latest.status === 'ready') {
@@ -301,8 +496,8 @@ export const App: React.FC = () => {
     const intervalMs = !allowlistTicket.daemonOnline
       ? 15_000
       : isNearCompletion
-        ? 2_000
-        : 5_000;
+        ? 3_000
+        : 6_000;
     const timerId = window.setInterval(poll, intervalMs);
     const onWake = () => {
       if (document.visibilityState === 'visible') {
@@ -404,13 +599,20 @@ export const App: React.FC = () => {
     }, 1200);
   };
 
-  const runGeneration = async (resolvedUserId: string, activeDateIso = getLocalDateIso()) => {
-    const token = spotifyToken ?? getStoredSpotifyToken();
+  const runGeneration = async (
+    resolvedUserId: string,
+    activeDateIso = getLocalDateIso(),
+    tokenOverride?: string
+  ) => {
+    let token = tokenOverride ?? (await ensureValidSpotifyToken().catch(() => null)) ?? spotifyToken;
     if (!token) {
       setSpotifyToken(null);
       setView('gate');
       triggerGateNotice('Conecte sua conta do Spotify para gerar sua recomendação.');
       return;
+    }
+    if (token !== spotifyToken) {
+      setSpotifyToken(token);
     }
     if (!isWorkerConfigured()) {
       setView('gate');
@@ -428,15 +630,43 @@ export const App: React.FC = () => {
 
     try {
       const { excludedAlbumIds, excludedAlbumKeys } = buildHistoryExclusionArgs();
-      const rec = await requestRecommendationViaApi(
-        {
-          source: 'spotify_oauth',
-          spotifyAccessToken: token,
-          excludedAlbumIds,
-          excludedAlbumKeys,
-        },
-        controller.signal
-      );
+      let rec: DailyRecommendation;
+      try {
+        rec = await requestRecommendationViaApi(
+          {
+            source: 'spotify_oauth',
+            spotifyAccessToken: token,
+            excludedAlbumIds,
+            excludedAlbumKeys,
+          },
+          controller.signal
+        );
+      } catch (firstErr) {
+        if (
+          firstErr instanceof ApiHttpError &&
+          firstErr.status === 401 &&
+          hasStoredSpotifyRefreshToken()
+        ) {
+          const refreshed = await refreshSpotifyToken();
+          if (refreshed) {
+            token = refreshed;
+            setSpotifyToken(refreshed);
+            rec = await requestRecommendationViaApi(
+              {
+                source: 'spotify_oauth',
+                spotifyAccessToken: refreshed,
+                excludedAlbumIds,
+                excludedAlbumKeys,
+              },
+              controller.signal
+            );
+          } else {
+            throw firstErr;
+          }
+        } else {
+          throw firstErr;
+        }
+      }
 
       const accountKey = rec.spotifyUserId ?? resolvedUserId;
       if (rec.spotifyUserId) setSpotifyUserId(rec.spotifyUserId);
@@ -455,17 +685,16 @@ export const App: React.FC = () => {
         return;
       }
       if (
-        err instanceof ApiHttpError &&
-        (err.status === 403 || err.code === 'SPOTIFY_NOT_ALLOWLISTED')
+        err instanceof SpotifyAllowlistError ||
+        (err instanceof ApiHttpError &&
+          (err.status === 403 || err.code === 'SPOTIFY_NOT_ALLOWLISTED'))
       ) {
-        openAllowlistFlow(err.message);
+        openAllowlistFlow({
+          fallbackMessage: err.message,
+          wasAuthenticated: true,
+        });
       } else if (err instanceof ApiHttpError && err.status === 401) {
-        clearSpotifyToken();
-        setSpotifyToken(null);
-        setSpotifyUserId(null);
-        triggerGateNotice(
-          'Sua sessão do Spotify expirou. Conecte sua conta novamente para continuar.'
-        );
+        handleSessionExpired();
       } else if (
         err instanceof ApiHttpError &&
         (err.status === 503 || err.code === 'GEMINI_UNAVAILABLE')
@@ -532,10 +761,21 @@ export const App: React.FC = () => {
       }
 
       // 2. Otherwise require live Spotify OAuth + Worker curation
-      const token = spotifyToken ?? getStoredSpotifyToken();
+      let token: string | null = null;
+      try {
+        token = await ensureValidSpotifyToken();
+      } catch (err) {
+        if (err instanceof SpotifyAllowlistError) {
+          openAllowlistFlow({ fallbackMessage: err.message, wasAuthenticated: true });
+          return;
+        }
+      }
       if (!token) {
-        triggerGateNotice('Conecte sua conta do Spotify para gerar sua recomendação.');
+        handleSessionExpired('Conecte sua conta do Spotify para gerar sua recomendação.');
         return;
+      }
+      if (token !== spotifyToken) {
+        setSpotifyToken(token);
       }
 
       let accountId = spotifyUserId ?? getStoredSpotifyUserId();
@@ -545,7 +785,11 @@ export const App: React.FC = () => {
           if (accountId) setSpotifyUserId(accountId);
         } catch (err) {
           if (err instanceof SpotifyAllowlistError) {
-            openAllowlistFlow(err.message);
+            openAllowlistFlow({ fallbackMessage: err.message, wasAuthenticated: true });
+            return;
+          }
+          if (err instanceof SpotifyUnauthorizedError) {
+            handleSessionExpired(err.message);
             return;
           }
         }
@@ -563,7 +807,7 @@ export const App: React.FC = () => {
         return;
       }
 
-      void runGeneration(quotaAccount, currentTodayIso);
+      void runGeneration(quotaAccount, currentTodayIso, token);
     } catch (err) {
       triggerGateNotice(
         err instanceof Error
@@ -619,23 +863,30 @@ export const App: React.FC = () => {
       <AllowlistModal
         open={allowlistModalOpen}
         ticket={allowlistTicket}
+        reason={allowlistReason}
+        recentApprovedEmail={recentApprovedEmail}
+        hasLocalHistory={history.length > 0}
         onClose={() => setAllowlistModalOpen(false)}
         onTicketCreated={(ticket) => {
           saveAllowlistTicket(ticket);
           setAllowlistTicket(ticket);
+          setAllowlistNeeded(false);
         }}
         onResetTicket={handleClearAllowlistTicket}
-        onCompleteAndReload={handleCompleteAllowlistAndReload}
+        onCompleteAndConnect={handleCompleteAllowlistAndConnect}
+        onRetryConnect={handleRetrySpotifyConnect}
       />
 
       {(view === 'gate' || (view === 'detail' && !activeRecommendation)) && (
         <RevealGate
           isAuthenticated={Boolean(spotifyToken)}
+          isAuthenticating={isAuthenticating}
           isLoading={isLoading}
           resetKey={gateResetKey}
           historyCount={history.length}
           hideGateContent={allowlistModalOpen}
           allowlistTicket={allowlistTicket}
+          allowlistNeeded={allowlistNeeded}
           onOpenAllowlistModal={() => setAllowlistModalOpen(true)}
           onDismissAllowlistTicket={handleClearAllowlistTicket}
           onCancelLoading={handleCancelLoading}

@@ -104,19 +104,22 @@ export class GmailAllowlistMailer implements Mailer {
       subject: '[Álbum do Dia] Sessão do Spotify for Developers expirou',
       text: [
         'A sessão do Chromium no Spotify for Developers expirou.',
-        'O daemon pausou a fila automática (modo offline) para não perder nenhum pedido.',
+        'A automação pausou a fila automática (modo offline) para não perder nenhum pedido.',
         '',
-        'Para reativar, execute no terminal da pasta allowlist-daemon:',
-        'npm run allowlist:login',
+        'Para reativar:',
+        '1) Execute localmente na pasta allowlist-daemon: npm run allowlist:login',
+        '2) Copie o conteúdo gerado em allowlist-daemon/.session-b64.txt para o Secret SPOTIFY_STORAGE_STATE_B64 no GitHub Actions.',
+        '3) Opcional: rode o workflow "Allowlist Runner" manualmente (com force_check = true) para reativar imediatamente.',
         '',
         `Página configurada: ${input.dashboardUrl}`,
       ].join('\n'),
       html: `
         <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; color: #1f1726; line-height: 1.6; max-width: 540px;">
           <h2 style="color: #691057;">Sessão do Spotify for Developers expirou</h2>
-          <p>O daemon pausou a fila automática e sinalizou o site como <strong>offline</strong> (quem entrar na fila aguardará por e-mail).</p>
-          <p>Para reconectar sua conta no perfil persistente do Chromium, rode no terminal em <code>allowlist-daemon/</code>:</p>
+          <p>A automação pausou a fila automática e sinalizou o site como <strong>offline</strong> (quem entrar na fila aguardará por e-mail).</p>
+          <p>Para reconectar sua conta e atualizar a sessão na nuvem (GitHub Actions), rode em <code>allowlist-daemon/</code>:</p>
           <pre style="background: #f4eff7; padding: 12px; border-radius: 6px;">npm run allowlist:login</pre>
+          <p>Em seguida, atualize o Secret <code>SPOTIFY_STORAGE_STATE_B64</code> no GitHub com o conteúdo de <code>allowlist-daemon/.session-b64.txt</code> e execute o workflow <strong>Allowlist Runner</strong> com <code>force_check = true</code>.</p>
           <p style="font-size: 13px; color: #5b4d68;">Dashboard: <a href="${safeUrl}">${safeUrl}</a></p>
         </div>
       `,

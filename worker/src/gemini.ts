@@ -66,10 +66,19 @@ const HEALTHY_CACHE_TTL_MS = 60_000;
 const UNHEALTHY_CACHE_TTL_MS = 30_000;
 const MODEL_QUOTA_COOLDOWN_MS = 15 * 60_000;
 const MODEL_NOT_FOUND_COOLDOWN_MS = 60 * 60_000;
+const MODEL_UNAVAILABLE_COOLDOWN_MS = 3 * 60_000;
+const PRIMARY_ATTEMPT_TIMEOUT_MS = 12_000;
+const FINAL_ATTEMPT_TIMEOUT_MS = 20_000;
+const DEFAULT_RETRY_DELAY_MS = 1_200;
 
 let cachedStatus: { result: GeminiAvailabilityResult; expiresAt: number } | null = null;
 let outageBreaker: { until: number; reason: string } | null = null;
 const modelCooldownUntil = new Map<string, number>();
+let retryDelayMs = DEFAULT_RETRY_DELAY_MS;
+
+export function setGeminiRetryDelayForTests(ms: number): void {
+  retryDelayMs = Math.max(0, ms);
+}
 
 export function recordGeminiOutage(httpStatus: number): void {
   const isQuotaOrAuth = httpStatus === 429 || httpStatus === 401 || httpStatus === 403;
@@ -92,6 +101,7 @@ export function resetGeminiStatusForTests(): void {
   cachedStatus = null;
   outageBreaker = null;
   modelCooldownUntil.clear();
+  retryDelayMs = DEFAULT_RETRY_DELAY_MS;
 }
 
 export function getModelsToTry(env: Env, stage: GeminiTaskStage = 'curate'): string[] {
@@ -186,6 +196,11 @@ export async function checkGeminiAvailability(env: Env): Promise<GeminiAvailabil
   return failResult;
 }
 
+async function sleepMs(ms: number): Promise<void> {
+  if (ms <= 0) return;
+  await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 async function callGeminiJson<T>(
   env: Env,
   prompt: string,
@@ -194,15 +209,22 @@ async function callGeminiJson<T>(
 ): Promise<T | null> {
   if (!env.GEMINI_API_KEY) return null;
 
+  const apiKey = env.GEMINI_API_KEY;
   const modelsToTry = getModelsToTry(env, stage);
   let lastHttpStatus = 0;
   let hadValidHttpResponse = false;
+  const transient5xxModels: string[] = [];
 
-  for (const model of modelsToTry) {
+  const tryModel = async (
+    model: string,
+    timeoutMs: number,
+    collectForRetry: boolean
+  ): Promise<T | null> => {
     const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
       model
-    )}:generateContent?key=${encodeURIComponent(env.GEMINI_API_KEY)}`;
+    )}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
+    let gotOkResponse = false;
     try {
       const res = await fetch(endpoint, {
         method: 'POST',
@@ -214,7 +236,7 @@ async function callGeminiJson<T>(
             temperature,
           },
         }),
-        signal: AbortSignal.timeout(22_000),
+        signal: AbortSignal.timeout(timeoutMs),
       });
 
       if (!res.ok) {
@@ -223,12 +245,18 @@ async function callGeminiJson<T>(
           modelCooldownUntil.set(model, Date.now() + MODEL_QUOTA_COOLDOWN_MS);
         } else if (res.status === 404) {
           modelCooldownUntil.set(model, Date.now() + MODEL_NOT_FOUND_COOLDOWN_MS);
+        } else if (res.status >= 500) {
+          modelCooldownUntil.set(model, Date.now() + MODEL_UNAVAILABLE_COOLDOWN_MS);
+          if (collectForRetry) {
+            transient5xxModels.push(model);
+          }
         }
         const errText = await res.text().catch(() => '');
         console.error(`[gemini] model=${model} HTTP ${res.status}: ${errText.slice(0, 240)}`);
-        continue;
+        return null;
       }
 
+      gotOkResponse = true;
       modelCooldownUntil.delete(model);
       hadValidHttpResponse = true;
       const body = (await res.json()) as {
@@ -237,11 +265,44 @@ async function callGeminiJson<T>(
       const rawText = body.candidates?.[0]?.content?.parts?.[0]?.text;
       if (!rawText) {
         console.error(`[gemini] model=${model} returned empty content`);
-        continue;
+        return null;
       }
       return JSON.parse(rawText) as T;
     } catch (err) {
+      if (!gotOkResponse) {
+        modelCooldownUntil.set(model, Date.now() + MODEL_UNAVAILABLE_COOLDOWN_MS);
+      }
       console.error(`[gemini] model=${model} parse/network error:`, err);
+      return null;
+    }
+  };
+
+  for (let i = 0; i < modelsToTry.length; i += 1) {
+    const model = modelsToTry[i];
+    const isLast = i === modelsToTry.length - 1;
+    const result = await tryModel(
+      model,
+      isLast ? FINAL_ATTEMPT_TIMEOUT_MS : PRIMARY_ATTEMPT_TIMEOUT_MS,
+      true
+    );
+    if (result !== null) return result;
+  }
+
+  // One quick retry pass for fast transient 503/5xx spikes (preferring lite models)
+  if (!hadValidHttpResponse && transient5xxModels.length > 0) {
+    const retryCandidates = [...transient5xxModels]
+      .sort((a, b) => Number(b.includes('lite')) - Number(a.includes('lite')))
+      .slice(0, 2);
+    await sleepMs(retryDelayMs);
+    for (let i = 0; i < retryCandidates.length; i += 1) {
+      const model = retryCandidates[i];
+      const isLast = i === retryCandidates.length - 1;
+      const result = await tryModel(
+        model,
+        isLast ? FINAL_ATTEMPT_TIMEOUT_MS : PRIMARY_ATTEMPT_TIMEOUT_MS,
+        false
+      );
+      if (result !== null) return result;
     }
   }
 

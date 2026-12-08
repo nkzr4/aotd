@@ -264,6 +264,18 @@ export class AllowlistScheduler {
         });
         return;
       }
+      if (
+        err instanceof Error &&
+        /não há usuários elegíveis para remoção/i.test(err.message)
+      ) {
+        await this.workerClient.progress({
+          id: entry.id,
+          status: 'failed',
+          errorMessage:
+            'No momento todas as vagas da allowlist estão protegidas pelo administrador. Tente novamente mais tarde.',
+        });
+        return;
+      }
       throw err;
     }
   }

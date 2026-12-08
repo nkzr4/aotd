@@ -5,11 +5,13 @@ import { formatCountdownMmSs, getTicketCountdownMaxSeconds } from './AllowlistMo
 
 interface RevealGateProps {
   isAuthenticated: boolean;
+  isAuthenticating?: boolean;
   isLoading: boolean;
   resetKey?: number;
   historyCount?: number;
   hideGateContent?: boolean;
   allowlistTicket?: AllowlistTicketView | null;
+  allowlistNeeded?: boolean;
   onOpenAllowlistModal?: () => void;
   onDismissAllowlistTicket?: () => void;
   onCancelLoading?: () => void;
@@ -57,11 +59,13 @@ const LOGOUT_ICON = (
 
 export const RevealGate: React.FC<RevealGateProps> = ({
   isAuthenticated,
+  isAuthenticating = false,
   isLoading,
   resetKey = 0,
   historyCount = 0,
   hideGateContent = false,
   allowlistTicket = null,
+  allowlistNeeded = false,
   onOpenAllowlistModal,
   onDismissAllowlistTicket,
   onCancelLoading,
@@ -156,19 +160,19 @@ export const RevealGate: React.FC<RevealGateProps> = ({
     }
   };
 
-  if (isLoading) {
+  if (isLoading || isAuthenticating) {
     return (
       <section
         id="gate-loader"
         className="gate-loader"
         aria-live="polite"
-        aria-label="Carregando recomendação"
+        aria-label={isAuthenticating ? 'Conectando sua conta do Spotify' : 'Carregando recomendação'}
       >
         <div className="loader">
-          <span className="loader-text">loading</span>
+          <span className="loader-text">{isAuthenticating ? 'connecting' : 'loading'}</span>
           <span className="load" />
         </div>
-        {showCancelLoading && onCancelLoading && (
+        {isLoading && showCancelLoading && onCancelLoading && (
           <div className="gate-loader-slow">
             <p className="gate-loader-slow-hint">Demorando muito?</p>
             <button
@@ -248,6 +252,22 @@ export const RevealGate: React.FC<RevealGateProps> = ({
               <p className="gate-lock-hint">
                 Configure <code>VITE_SPOTIFY_CLIENT_ID</code> para habilitar o login OAuth.
               </p>
+            )}
+            {!allowlistTicket && allowlistNeeded && onOpenAllowlistModal && (
+              <div className="allowlist-gate-banner">
+                <button
+                  type="button"
+                  className="allowlist-gate-banner-btn"
+                  onClick={onOpenAllowlistModal}
+                >
+                  <span className="allowlist-gate-banner-kicker">
+                    Conta fora da allowlist
+                  </span>
+                  <span className="allowlist-gate-banner-detail">
+                    Toque aqui para solicitar acesso ou reentrar na fila
+                  </span>
+                </button>
+              </div>
             )}
             {allowlistTicket && (
               <div className="allowlist-gate-banner">

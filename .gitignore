@@ -15,3 +15,5 @@ allowlist-daemon/.env
 allowlist-daemon/.env.*
 !allowlist-daemon/.env.example
 allowlist-daemon/.browser-profile/
+allowlist-daemon/.session-b64.txt
+allowlist-daemon/storage-state.json

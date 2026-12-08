@@ -1,10 +1,11 @@
+import fs from 'node:fs';
 import readline from 'node:readline/promises';
 import { stdin as input, stdout as output } from 'node:process';
 import { loadConfig } from './config';
 import { SpotifyDashboardController } from './spotifyDashboard';
 
 async function main(): Promise<void> {
-  const config = loadConfig({ requireApiConfig: false });
+  const config = loadConfig({ requireApiConfig: false, ignoreStorageState: true });
   const dashboard = new SpotifyDashboardController({
     dashboardUsersUrl: config.dashboardUsersUrl,
     executablePath: config.chromiumExecutablePath,
@@ -33,6 +34,16 @@ async function main(): Promise<void> {
         `  #${user.index + 1} ${user.name} <${user.email}>${user.isProtected ? ' [PROTECTED]' : ''}`
       );
     }
+
+    const state = await dashboard.exportStorageState();
+    const b64 = Buffer.from(JSON.stringify(state), 'utf8').toString('base64');
+    fs.writeFileSync(config.sessionExportPath, `${b64}\n`, { mode: 0o600 });
+    console.log(
+      `\n[login] Sessão exportada para nuvem (GitHub Actions): ${config.sessionExportPath}`
+    );
+    console.log(
+      '[login] Atualize o Secret SPOTIFY_STORAGE_STATE_B64 no GitHub com o conteúdo desse arquivo.'
+    );
   } finally {
     await dashboard.close();
   }

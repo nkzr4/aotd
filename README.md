@@ -17,7 +17,7 @@
   - **Descoberta de candidatos (Etapa A / *deep cuts*):** `gemini-3.5-flash-lite` (500 RPD / 15 RPM) propõe álbuns de estúdio reais e aclamados, validados e filtrados estritamente na API do Spotify (sem EPs, coletâneas, *live*, singles ou discos já ouvidos).
   - **Curadoria editorial em PT-BR (Etapa B):** prioriza `gemini-3.8-flash` (20 RPD) → `gemini-3.6-flash` (20 RPD) → `gemini-3.5-flash-lite` (500 RPD), com cooldown automático por modelo em respostas HTTP `429`/`404`.
 - **Experiência PWA & Editorial:** capa 3D interativa com lightbox, player oficial do Spotify (`352px`), seção *Outros Álbuns do Artista*, **exportação de card visual para Instagram Stories**, histórico sincronizado em nuvem (**Cloudflare KV**) + cache local (`localStorage`) e trava diária pelo fuso horário local com reuso no mesmo dia sem gasto extra de tokens.
-- **Fila automática da Allowlist:** contorna o limite de 5 contas do *Development Mode* do Spotify Developer Dashboard com rotação FIFO automatizada (`5 min` no ciclo completo ou `~20s` em *fast-track* quando há vaga), controle de limite diário do Spotify (5 adições/dia com reset à meia-noite) e notificação opcional por e-mail via **Gmail SMTP**.
+- **Fila automática da Allowlist (nuvem ou local):** contorna o limite de 5 contas do *Development Mode* do Spotify Developer Dashboard com rotação FIFO automatizada (`5 min` no ciclo completo ou `~1 min` em nuvem / `~20s` local quando há vaga livre), controle de limite diário do Spotify (5 adições/dia com reset à meia-noite), disparo sob demanda do **GitHub Actions** pelo Worker e notificação opcional por e-mail via **Gmail SMTP**.
 
 ---
 
@@ -52,11 +52,12 @@ album-of-the-day/
 │   │   ├── allowlist.ts         # Estado da fila, heartbeats do daemon e cota diária de 5 adições
 │   │   └── fallback.ts          # Curadoria determinística caso o Gemini esteja indisponível
 │   └── wrangler.toml
-├── allowlist-daemon/            # Automação local opcional para o User Management do Spotify
-│   ├── scripts/                 # Instalador/desinstalador systemd --user
-│   └── src/                     # Playwright Chromium, scheduler FIFO, cliente Worker e Gmail SMTP
+├── allowlist-daemon/            # Automação Playwright para o User Management (GitHub Actions ou local)
+│   ├── scripts/                 # Instalador/desinstalador systemd --user (modo local opcional)
+│   └── src/                     # Playwright Chromium (storageState/perfil), scheduler FIFO, run:once e Gmail SMTP
 └── .github/workflows/
-    └── deploy-pages.yml         # CI/CD: testes, build de produção e publicação no GitHub Pages
+    ├── deploy-pages.yml         # CI/CD: testes, build de produção e publicação no GitHub Pages
+    └── allowlist-runner.yml     # Runner sob demanda (workflow_dispatch + cron) da fila da allowlist
 ```
 
 ---
@@ -118,35 +119,49 @@ npx wrangler deploy
 
 ---
 
-## Fila Automática da Allowlist (`allowlist-daemon/`)
+## Fila Automática da Allowlist (`allowlist-daemon/` + GitHub Actions)
 
 Quando um usuário tenta conectar uma conta que ainda não está entre as 5 vagas do *Development Mode* (erro `403`), o app exibe automaticamente o fluxo da fila da allowlist com nome e e-mail do Spotify.
 
-- **Daemon online:** quando há 5 usuários cadastrados, o daemon remove o usuário #1 elegível aos `4:00` (respeitando `PROTECTED_EMAILS`), adiciona o próximo da fila aos `4:40` e libera o acesso aos `5:00` com recarregamento limpo. Se houver vaga livre (`< 5`), conclui em *fast-track* (`~20s`).
+- **Automação online (nuvem via GitHub Actions):** quando um usuário entra na fila, o Cloudflare Worker dispara imediatamente o workflow [`allowlist-runner.yml`](.github/workflows/allowlist-runner.yml) via `workflow_dispatch` (com *cold start* de ~30–60s). Em ciclo cheio (`5/5`), o tempo de inicialização é absorvido dentro da janela de `5 min` (remove o usuário #1 elegível aos `4:00`, adiciona o novo aos `4:40` e libera aos `5:00`). Se houver vaga livre (`< 5`), conclui em `~1 min`.
 - **Limite diário do Spotify (24h):** respeita o teto de 5 adições diárias imposto pelo Spotify Developer Dashboard, informando o horário de reset caso o limite do dia já tenha sido atingido.
-- **Notificação por e-mail:** envia aviso opcional ao usuário (e alerta ao administrador caso a sessão do Spotify expire) via **Gmail SMTP com Senha de App**.
+- **Notificação por e-mail:** envia aviso ao usuário quando aplicável (e alerta ao administrador caso os cookies da sessão do Spotify expirem) via **Gmail SMTP com Senha de App**.
 
-### Configuração e execução local
+### Configuração na nuvem (GitHub Actions — custo R$ 0)
+
+1. **Exporte a sessão autenticada do Spotify localmente** (gera `allowlist-daemon/.session-b64.txt`, ignorado pelo git):
+   ```bash
+   cd allowlist-daemon
+   npm run allowlist:login            # faz login no Spotify for Developers e já exporta .session-b64.txt
+   # ou, se a sessão local já estiver ativa:
+   npm run allowlist:export-session
+   ```
+2. **Crie um Fine-Grained Personal Access Token no GitHub** restrito apenas a este repositório com permissão **Actions: Read and write** (nenhuma outra permissão necessária).
+3. **Salve o token no Cloudflare Worker e faça deploy:**
+   ```bash
+   cd worker
+   npx wrangler secret put GITHUB_DISPATCH_TOKEN
+   npx wrangler deploy
+   ```
+4. **Configure os Secrets no GitHub** (*Settings → Secrets and variables → Actions → Secrets*):
+   - `ALLOWLIST_ADMIN_TOKEN`: mesmo valor salvo no Cloudflare Worker
+   - `SPOTIFY_STORAGE_STATE_B64`: conteúdo inteiro de `allowlist-daemon/.session-b64.txt`
+   - `PROTECTED_EMAILS`: e-mails separados por vírgula que nunca devem ser removidos (ex.: seu e-mail principal)
+   - `GMAIL_USER`, `GMAIL_APP_PASSWORD`, `ADMIN_ALERT_EMAIL` (opcional, para e-mails de liberação e alerta de expiração de sessão)
+   - `API_BASE_URL`, `SPOTIFY_CLIENT_ID`, `SITE_URL` (opcionais — o workflow já usa os padrões de produção do projeto)
+5. **Valide na nuvem:** em *Actions → Allowlist Runner → Run workflow*, marque `force_check = true` e clique em *Run workflow*. Se tudo estiver certo, você pode desligar o serviço local (`cd allowlist-daemon && npm run service:uninstall`).
+
+### Execução local opcional (`systemd --user`)
+
+Se preferir rodar o daemon na própria máquina (sem configurar `GITHUB_DISPATCH_TOKEN` no Worker):
 
 ```bash
 cd allowlist-daemon
 npm install
 cp .env.example .env
+npm run allowlist:login
+npm run allowlist:inspect
+npm start
+# ou como serviço em segundo plano:
+npm run service:install
 ```
-
-Preencha no `.env` os campos `API_BASE_URL`, `ALLOWLIST_ADMIN_TOKEN` (idêntico ao secret do Worker), `SPOTIFY_CLIENT_ID`, `PROTECTED_EMAILS`, `SITE_URL`, `GMAIL_USER`, `GMAIL_APP_PASSWORD` e `ADMIN_ALERT_EMAIL`.
-
-1. Autentique o perfil persistente do Chromium no Spotify for Developers (execução única ou após expiração de sessão):
-   ```bash
-   npm run allowlist:login
-   ```
-2. Valide os seletores da página *User Management* (somente leitura):
-   ```bash
-   npm run allowlist:inspect
-   ```
-3. Inicie o daemon manualmente ou instale como serviço `systemd --user`:
-   ```bash
-   npm start
-   # ou para rodar automaticamente em segundo plano:
-   npm run service:install
-   ```
